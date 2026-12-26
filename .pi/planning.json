@@ -1,0 +1,8 @@
+{
+  "models": {
+    "researcher": "maya/qwen4-35b-a3b",
+    "planner": "maya/qwen4-35b-a3b",
+    "verifier": "maya/qwen4-35b-a3b",
+    "executor": "maya/qwen4-35b-a3b"
+  }
+}
