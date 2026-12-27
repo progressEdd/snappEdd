@@ -17,7 +17,7 @@ package app
 //     pointers-to-array; Odin passes fixed arrays by value, which does not
 //     match C's pointer decay (verified by spike).
 //   - This Odin dev version spells boolean operators `||` / `&&` / `!`.
-//   - Link flags: -lavformat -lavcodec -lavswscale -lavutil (supplied by
+//   - Link flags: -lavformat -lavcodec -lswscale -lavutil (supplied by
 //     build.sh; on NixOS the nix-shell wrapper provides the -L paths).
 //
 // Full-range is load-bearing (research verification pass): the source is
@@ -50,17 +50,17 @@ decode_clip_preview :: proc(clip_path: string, preview_width: i32) -> ([]Frame, 
 
 	src_w, src_h := c.int(sess.ctx.width), c.int(sess.ctx.height)
 	if src_w <= 0 || src_h <= 0 do return nil, "decode: non-positive source dimensions"
-	// Scaled height, rounded to even (chroma-friendly; matches scale=W:-2).
-	ph := (src_h*c.int(preview_width) + src_w/2) / src_w
+	// Scaled height matching ffmpeg scale=W:-2: truncate, then round up to
+	// even (chroma-friendly). For 3504x2336 -> 640 wide this yields 426.
+	ph := (src_h*c.int(preview_width)) / src_w
 	if ph % 2 != 0 do ph += 1
+	if ph < 2 do ph = 2 // degenerate tiny widths (e.g. a 1px counting pass) still need a valid frame
 
-	sws := sws_getContext(
-		src_w, src_h, c.int(sess.ctx.pix_fmt),
-		c.int(preview_width), ph, AV_PIX_FMT_RGB24,
-		0, nil, nil, nil, // flags: none — let swscale honor the JPEG-range source
-	)
-	if sws == nil do return nil, "decode: sws_getContext failed"
-	defer sws_freeContext(sws)
+	// swscale context is created lazily on the first decoded frame: the
+	// source pixel format is NONE (-1) in the container params and only
+	// becomes known (yuvj420p) once the decoder reads the bitstream.
+	sws: ^SwSContext = nil
+	defer free_sws_if_set(sws)
 
 	row_stride := c.int(preview_width) * 3
 	dst_buf := make([]u8, int(row_stride*ph))
@@ -82,6 +82,7 @@ decode_clip_preview :: proc(clip_path: string, preview_width: i32) -> ([]Frame, 
 			for {
 				rret := avcodec_receive_frame(sess.ctx, sess.frame)
 				if rret == 0 {
+					if e := ensure_sws(&sws, &sess, c.int(preview_width), ph); e != "" do return nil, e
 					scale_frame_to_rgb(sws, sess.frame, dst_buf, preview_width, i32(ph), row_stride, src_h)
 					frame := Frame{
 						width  = preview_width,
@@ -105,6 +106,7 @@ decode_clip_preview :: proc(clip_path: string, preview_width: i32) -> ([]Frame, 
 	for {
 		rret := avcodec_receive_frame(sess.ctx, sess.frame)
 		if rret == 0 {
+			if e := ensure_sws(&sws, &sess, c.int(preview_width), ph); e != "" do return nil, e
 			scale_frame_to_rgb(sws, sess.frame, dst_buf, preview_width, i32(ph), row_stride, src_h)
 			frame := Frame{
 				width  = preview_width,
@@ -135,13 +137,9 @@ decode_frame_full :: proc(clip_path: string, index: i32) -> (Frame, string) {
 	if src_w <= 0 || src_h <= 0 do return Frame{}, "decode: non-positive source dimensions"
 
 	// Native-resolution convert to RGB24 (identity geometry, full range).
-	sws := sws_getContext(
-		src_w, src_h, c.int(sess.ctx.pix_fmt),
-		src_w, src_h, AV_PIX_FMT_RGB24,
-		0, nil, nil, nil,
-	)
-	if sws == nil do return Frame{}, "decode: sws_getContext failed"
-	defer sws_freeContext(sws)
+	// swscale context created lazily on the first frame (see decode_clip_preview).
+	sws: ^SwSContext = nil
+	defer free_sws_if_set(sws)
 
 	row_stride := src_w * 3
 	dst_buf := make([]u8, int(row_stride*src_h))
@@ -151,14 +149,15 @@ decode_frame_full :: proc(clip_path: string, index: i32) -> (Frame, string) {
 
 	// Receive-loop helper: materialize the wanted frame, discard earlier ones.
 	receive_one :: proc(
-		sess: ^DecodeSession, sws: ^SwSContext, dst: []u8,
+		sess: ^DecodeSession, sws_ref: ^^SwSContext, dst: []u8,
 		row_stride: c.int, dst_w, dst_h: i32, count: ^i32, want: i32,
 	) -> (Frame, bool, string) {
 		for {
 			rret := avcodec_receive_frame(sess.ctx, sess.frame)
 			if rret == 0 {
+				if e := ensure_sws(sws_ref, sess, c.int(dst_w), c.int(dst_h)); e != "" do return Frame{}, false, e
 				if count^ == want {
-					scale_frame_to_rgb(sws, sess.frame, dst, dst_w, dst_h, row_stride, c.int(dst_h))
+					scale_frame_to_rgb(sws_ref^, sess.frame, dst, dst_w, dst_h, row_stride, c.int(dst_h))
 					return Frame{
 						width  = dst_w,
 						height = dst_h,
@@ -183,7 +182,7 @@ decode_frame_full :: proc(clip_path: string, index: i32) -> (Frame, string) {
 		} else if sess.pkt.stream_index == sess.video_idx {
 			sret := avcodec_send_packet(sess.ctx, sess.pkt)
 			if sret < 0 && sret != AVERROR_EAGAIN do return Frame{}, fmt.aprintf("decode: avcodec_send_packet failed: %d", sret)
-			frame, found, ferr := receive_one(&sess, sws, dst_buf, row_stride, i32(src_w), i32(src_h), &count, index)
+			frame, found, ferr := receive_one(&sess, &sws, dst_buf, row_stride, i32(src_w), i32(src_h), &count, index)
 			if ferr != "" do return Frame{}, ferr
 			if found do return frame, ""
 		}
@@ -192,11 +191,28 @@ decode_frame_full :: proc(clip_path: string, index: i32) -> (Frame, string) {
 	// Drain: flush buffered frames with a NULL packet.
 	sret := avcodec_send_packet(sess.ctx, nil)
 	if sret < 0 && sret != AVERROR_EAGAIN do return Frame{}, fmt.aprintf("decode: flush send_packet failed: %d", sret)
-	frame, found, ferr := receive_one(&sess, sws, dst_buf, row_stride, i32(src_w), i32(src_h), &count, index)
+	frame, found, ferr := receive_one(&sess, &sws, dst_buf, row_stride, i32(src_w), i32(src_h), &count, index)
 	if ferr != "" do return Frame{}, ferr
 	if found do return frame, ""
 
 	return Frame{}, fmt.aprintf("decode: frame index %d out of range (decoded %d frames)", index, count)
+}
+
+// Create the swscale context on first use. The source pixel format is only
+// authoritative on a decoded frame (sess.frame.format): the container params
+// report AV_PIX_FMT_NONE (-1) for h264 until the decoder reads the bitstream,
+// and feeding -1 to sws_getContext trips an internal swscale assertion.
+ensure_sws :: proc(sws_ref: ^^SwSContext, sess: ^DecodeSession, dst_w, dst_h: c.int) -> string {
+	if sws_ref^ != nil do return ""
+	src_w, src_h := c.int(sess.ctx.width), c.int(sess.ctx.height)
+	sws_ref^ = sws_getContext(src_w, src_h, sess.frame.format, dst_w, dst_h, AV_PIX_FMT_RGB24, 0, nil, nil, nil)
+	if sws_ref^ == nil do return "decode: sws_getContext failed"
+	return ""
+}
+
+// Free a lazily-created swscale context at scope exit (nil-safe).
+free_sws_if_set :: proc(p: ^SwSContext) {
+	if p != nil do sws_freeContext(p)
 }
 
 // Own a copy of a buffer (the decode scratch buffers are reused per frame).
@@ -268,8 +284,10 @@ AVCodecContext :: struct {
 }
 
 AVFrame :: struct {
-	data:     [8]^u8,
-	linesize: [8]c.int,
+	data:     [8]^u8,    // offset 0
+	linesize: [8]c.int,  // offset 64
+	_pad:     [20]u8,    // width (104) / height (108) live here; we don't read them
+	format:   c.int,     // offset 116 — the frame's actual pixel format
 }
 
 AVPacket :: struct {
