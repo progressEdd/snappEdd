@@ -26,3 +26,9 @@ fi
 FFMPEG_LINK_FLAGS="-lavformat -lavcodec -lswscale -lavutil"
 
 odin build src -out:bin/snappEdd -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS" "$@"
+
+# Headless decode test harness (01-02 Task 2). Imports the app package (src)
+# for decode_clip_preview / decode_frame_full; same collections + link flags.
+# Note: importing src pulls in the raylib/clay imports of main.odin/app.odin,
+# so this binary links them too — but it never opens a window (headless).
+odin build src/cmd/decodedump -out:bin/decodedump -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
