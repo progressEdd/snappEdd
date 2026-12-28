@@ -524,12 +524,62 @@ draw_scrub_output_box :: proc(c: ^AppState, box: rl.Rectangle) {
 }
 
 // ---------------------------------------------------------------------------
-// Save seam — Task 3 fills this in (button, touch, and the `s` key all
-// converge here). Task 2 keeps it a status-line placeholder so the wiring
-// (button hit-test + key map) is verifiable before the pipeline lands.
+// Save flow (Task 3) — button, touch, and the `s` key all converge here.
+// Full-res decode → PANA APP1 lift → next-free write; every outcome (success
+// or error) lands in the status line — no dialogs (UI spec: "save feedback =
+// status line").
 // ---------------------------------------------------------------------------
 
 scrub_save_current :: proc(c: ^AppState) {
-	// Task 3: full-res decode → PANA APP1 splice → next-free write.
-	scrub.status_error = "save flow lands in Task 3"
+	if len(scrub.uniques) == 0 {
+		scrub.status_error = "nothing to save — no frames decoded"
+		return
+	}
+	// 1. The saved name uses the TRUE clip frame index behind current_unique
+	//    (the filmstrip shows uniques; P1020803_f0042 style).
+	index := scrub.uniques[scrub.current_unique]
+
+	// 2. PANA lift first: no PANA APP1 ⇒ no save (SNAP-04 — never write
+	//    EXIF-less frames; a frame without camera EXIF is a bug, not a
+	//    fallback).
+	mp4_data, rerr := read_whole_file(scrub.clip_path)
+	if rerr != "" {
+		scrub.status_error = rerr
+		return
+	}
+	defer delete(mp4_data)
+	app1 := find_pana_app1(mp4_data)
+	if len(app1) == 0 {
+		scrub.status_error = "no EXIF in source"
+		return
+	}
+	// app1 views mp4_data (find_pana_app1 contract) — mp4_data stays alive
+	// via the defer until save_frame_jpeg has spliced the segment out.
+
+	// 3. Full-res decode (native 3504×2336).
+	frame, derr := decode_frame_full(scrub.clip_path, cast(i32) index)
+	if derr != "" {
+		scrub.status_error = derr
+		return
+	}
+	defer delete(frame.rgb)
+
+	// 4. Output folder: typed path verbatim (SNAP-05); empty = clip's folder.
+	dir := strings.trim_space(scrub.output_field)
+	if len(dir) == 0 { dir = folder_of(scrub.clip_path) }
+
+	// 5. Next-free name (SNAP-06): never overwrites an earlier save.
+	path := frame_output_name(dir, base_of(scrub.clip_path), index)
+
+	// 6. Encode + splice + write (SNAP-03/04).
+	msg := save_frame_jpeg(frame, app1, path)
+	if msg != "" {
+		scrub.status_error = msg
+		return
+	}
+
+	// 7. Status line confirms: "Saved <basename>" (and the steady-state
+		// "frame N/M · saved <name>" suffix carries it forward).
+	scrub.status_error = ""
+	scrub.saved_name = scrub_basename(path)
 }
