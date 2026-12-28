@@ -86,9 +86,17 @@ clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 	case .FolderPrompt:
 		build_folder_prompt(c)
 	case .Scrub:
-		build_scrub_stub(c)
+		build_scrub(c)
 	}
-	return clay.EndLayout(rl.GetFrameTime())
+	commands := clay.EndLayout(rl.GetFrameTime())
+	// Scrub pointer pass (01-05 Task 2): strip taps / drag-scroll / Save /
+	// output-field focus need this frame's commands and must run before the
+	// draw pass — main.odin keeps a single gallery_pointer_pass call, and the
+	// scrub view dispatches from here instead of adding a second call site.
+	if c.view == .Scrub {
+		scrub_pointer_pass(c, commands)
+	}
+	return commands
 }
 
 clay_to_rl_color :: proc(color: clay.Color) -> rl.Color {
@@ -128,7 +136,15 @@ draw_clay_commands :: proc(st: ^AppState, commands: clay.ClayArray(clay.RenderCo
 		case .ScissorEnd:
 			rl.EndScissorMode()
 		case .Custom:
-			draw_custom_command(st, command)
+			// Scrub custom elements are magic-tagged (first payload field);
+			// gallery payloads start with an OverlayKind enum (0..4), so the
+			// magic can never collide.
+			custom_data := command.renderData.custom.customData
+			if custom_data != nil && (^i32)(custom_data)^ == SCRUB_PAYLOAD_MAGIC {
+				draw_scrub_custom(st, command)
+			} else {
+				draw_custom_command(st, command)
+			}
 		case .None, .Border, .Image, .OverlayColorStart, .OverlayColorEnd:
 			// Borders/images/overlays: skeleton-only for now (01-04 draws its
 			// borders in the overlay pass instead).
@@ -219,7 +235,31 @@ handle_input :: proc(c: ^AppState) {
 }
 
 handle_scrub_input :: proc(c: ^AppState) {
-	// Esc / Backspace: back to gallery (the scrub view itself is 01-05).
+	// --- output-field text input (takes priority while focused) ---
+	if scrub.output_focus {
+		for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+			if ch >= 32 && ch < 127 {
+				scrub.output_field = fmt.aprintf("%s%c", scrub.output_field, rune(ch))
+			}
+		}
+		if rl.IsKeyPressed(.BACKSPACE) && len(scrub.output_field) > 0 {
+			// strip one trailing character (bytes; typed paths are ASCII).
+			scrub.output_field = scrub.output_field[:len(scrub.output_field) - 1]
+		}
+		if rl.IsKeyPressed(.ENTER) || rl.IsKeyPressed(.ESCAPE) {
+			scrub.output_focus = false // Esc defocuses first; a second press leaves
+		}
+		return
+	}
+
+	// --- scrub key map (plan 01-05 Task 2) ---
+	if rl.IsKeyPressed(.LEFT) { scrub_set_current(scrub.current_unique - 1) }
+	if rl.IsKeyPressed(.RIGHT) { scrub_set_current(scrub.current_unique + 1) }
+	if rl.IsKeyPressed(.HOME) { scrub_set_current(0) }
+	if rl.IsKeyPressed(.END) { scrub_set_current(len(scrub.uniques) - 1) }
+	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		if rune(ch) == 's' || rune(ch) == 'S' { scrub_save_current(c) }
+	}
 	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
 		c.view = .Gallery
 	}
@@ -311,3 +351,9 @@ preview_for :: proc(c: ^PreviewCache, clip_path: string, width: i32 = 720) -> []
 	}
 	return frames
 }
+
+// preview_cache — the session-wide preview-strip cache instance (01-02 Task 3
+// machinery; 01-05 Task 2 owns the instance). One instance keeps the decode-once
+// guarantee across views: the gallery thumbs use decode_frame_full directly
+// (photos.odin), so strips are only ever requested through here.
+preview_cache: PreviewCache

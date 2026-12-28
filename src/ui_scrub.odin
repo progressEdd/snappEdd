@@ -1,0 +1,535 @@
+package app
+
+// Scrub view (01-05 Task 2): the Clay element tree for an opened MP4 —
+// top bar (clip filename | output-folder field | Save), letterboxed preview,
+// a filmstrip of DEDUPLICATED unique frames with level badges (SNAP-14/15),
+// and the status line that carries every save result or error ("save
+// feedback = status line", no dialogs). The save flow itself lands in
+// Task 3 behind the scrub_save_current seam.
+//
+// Same division of labour as the gallery: Clay owns geometry, this file owns
+// pixels. Custom elements carry a ScrubPayload (magic-tagged so app.odin's
+// draw dispatch can tell scrub commands from gallery ones) through the
+// render-command stream. Scroll is app-owned (strip_scroll_x rides in
+// through clip.childOffset) — the same proven pattern as grid_scroll_y.
+
+import "core:c"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import rl "vendor:raylib"
+import clay "local:vendor/clay"
+
+// ---------------------------------------------------------------------------
+// Layout constants
+// ---------------------------------------------------------------------------
+
+SCRUB_PREVIEW_W :: 720   // preview strip decode width (01-02 cache)
+TOP_BAR_H       :: 44
+STRIP_H         :: 110   // filmstrip band ~110 px (plan)
+STATUS_H        :: 30
+STRIP_TILE_W    :: 96    // ~96 px thumbnail (plan)
+STRIP_TILE_H    :: 64    // 3:2 thumb
+STRIP_GAP       :: 8
+DOT_ROW_H       :: 12
+OUT_FIELD_W     :: 340
+OUT_FIELD_H     :: 26
+
+// ---------------------------------------------------------------------------
+// Scrub payloads (custom elements → draw/pointer passes)
+// ---------------------------------------------------------------------------
+
+// Magic tag in the payload's first field — app.odin's draw dispatch reads it
+// to route scrub custom commands here (gallery payloads start with an
+// OverlayKind enum, values 0..4, which can never collide).
+SCRUB_PAYLOAD_MAGIC :: 0x53435542 // "SCUB"
+
+ScrubPayload :: struct {
+	magic:       i32,
+	slot:        int, // -1 = preview_area, -2 = output field, ≥0 = unique slot
+	frame_index: int, // clip frame index behind the slot (-1 for non-tiles)
+	badged:      bool,
+}
+
+// Stable-address payloads for the fixed custom elements.
+scrub_preview_payload : ScrubPayload = {magic = SCRUB_PAYLOAD_MAGIC, slot = -1, frame_index = -1}
+scrub_outbox_payload  : ScrubPayload = {magic = SCRUB_PAYLOAD_MAGIC, slot = -2, frame_index = -1}
+
+// Tile payloads for the current frame — rebuilt (fixed size) before element
+// emission so the rawptrs handed to Clay stay valid through draw + pointer.
+strip_payloads: [dynamic]ScrubPayload
+
+// ---------------------------------------------------------------------------
+// Scrub session state (owned here; app.odin's input map mutates it)
+// ---------------------------------------------------------------------------
+
+ScrubSession :: struct {
+	clip_path:   string,
+	initialized: bool,
+	strip:       []Frame, // preview strip — borrowed from the PreviewCache
+	uniques:     []int,       // unique frame indices into strip
+	badges:      map[int]bool, // clip frame index → badged (level frames)
+	textures:    map[int]rl.Texture2D, // unique slot → uploaded thumb
+	current_unique: int,      // index into uniques
+	strip_scroll_x: f32,      // app-owned filmstrip scroll (px from content left)
+	output_field:  string,   // output-folder override text (pre-filled, typed verbatim)
+	output_focus:  bool,     // output field takes typed characters while focused
+	status_error:  string,   // last error (replaces the status line)
+	saved_name:    string,   // last saved basename ("· saved <name>" suffix)
+}
+
+scrub: ScrubSession
+
+// ---------------------------------------------------------------------------
+// Clip open / analysis (once per clip, cached alongside the strip)
+// ---------------------------------------------------------------------------
+
+folder_of :: proc(path: string) -> string {
+	i := strings.last_index(path, "/")
+	if i < 0 { return "." }
+	if i == 0 { return "/" }
+	return path[:i]
+}
+
+base_of :: proc(path: string) -> string {
+	i := strings.last_index(path, "/")
+	base := path[i+1:]
+	if j := strings.last_index(base, "."); j >= 0 { return base[:j] }
+	return base
+}
+
+// ensure_scrub_clip (re)initializes the session when the open clip changed:
+// preview_for(clip, 720) via the app cache, then unique_frame_indices +
+// level_badges computed ONCE per clip. The strip is cache-owned — it stays
+// valid while the scrub view holds the clip (only preview_for evicts, and
+// nothing else requests strips while scrubbing).
+ensure_scrub_clip :: proc(c: ^AppState) {
+	if scrub.initialized && scrub.clip_path == c.scrub_path { return }
+
+	// Fresh clip: drop the previous clip's textures.
+	if scrub.textures != nil {
+		for _, t in scrub.textures { rl.UnloadTexture(t) }
+		scrub.textures = nil
+	}
+	scrub.clip_path = c.scrub_path
+	scrub.initialized = true
+	scrub.uniques = nil
+	scrub.badges = nil
+	scrub.current_unique = 0
+	scrub.strip_scroll_x = 0
+	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
+	scrub.output_focus = false
+	scrub.status_error = ""
+	scrub.saved_name = ""
+
+	strip := preview_for(&preview_cache, c.scrub_path, SCRUB_PREVIEW_W)
+	if strip == nil {
+		scrub.strip = nil
+		scrub.status_error = fmt.aprintf("decode failed: %s", scrub_basename(c.scrub_path))
+		return
+	}
+	scrub.strip = strip
+	scrub.uniques = unique_frame_indices(strip)
+	scrub.badges = level_badges(strip, scrub.uniques)
+}
+
+// strip_texture uploads (once per unique slot) the RGBA texture for a
+// unique frame from the cached strip. scale_box with dst_w == source width
+// is an identity box pass that converts RGB24 → RGBA32 (raylib's format).
+strip_texture :: proc(slot: int) -> Maybe(rl.Texture2D) {
+	if slot < 0 || slot >= len(scrub.uniques) { return nil }
+	if scrub.textures == nil { scrub.textures = make(map[int]rl.Texture2D) }
+	if t, ok := scrub.textures[slot]; ok { return t }
+	f := scrub.strip[scrub.uniques[slot]]
+	rgba, tw, th := scale_box(f.rgb, f.width, f.height, 3, f.width)
+	defer delete(rgba)
+	tex := upload_rgba_texture(rgba, tw, th)
+	if tex.id == 0 { return nil }
+	scrub.textures[slot] = tex
+	return tex
+}
+
+// ---------------------------------------------------------------------------
+// Status line — "frame 14/30 · saved <name>" / errors (rebuilt only when a
+// component changes; Clay's measure cache holds string pointers, so a fresh
+// fmt.aprintf every frame would dangle — the gallery's status_text pattern).
+// ---------------------------------------------------------------------------
+
+scrub_status_text: string
+
+update_scrub_status :: proc() {
+	fresh := ""
+	if scrub.status_error != "" {
+		fresh = scrub.status_error
+	} else if len(scrub.uniques) > 0 {
+		frame_no := scrub.uniques[scrub.current_unique] + 1
+		fresh = fmt.aprintf("frame %d/%d", frame_no, len(scrub.strip))
+		if scrub.saved_name != "" {
+			fresh = fmt.aprintf("%s · saved %s", fresh, scrub.saved_name)
+		}
+	} else {
+		fresh = scrub_basename(scrub.clip_path)
+	}
+	if fresh != scrub_status_text {
+		scrub_status_text = fresh // previous string bounded-leaks (one per change)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Element tree (names are the grep contract)
+// ---------------------------------------------------------------------------
+
+build_scrub :: proc(c: ^AppState) {
+	ensure_scrub_clip(c)
+	update_scrub_status()
+
+	// Tile payloads: fixed size before emission; pointers stay valid.
+	delete(strip_payloads)
+	n_uniq := len(scrub.uniques)
+	strip_payloads = make([dynamic]ScrubPayload, 0, max(n_uniq, 1))
+	for slot := 0; slot < n_uniq; slot += 1 {
+		fi := scrub.uniques[slot]
+		append(&strip_payloads, ScrubPayload{
+			magic = SCRUB_PAYLOAD_MAGIC, slot = slot,
+			frame_index = fi, badged = fi in scrub.badges,
+		})
+	}
+
+	if clay.UI(clay.ID("scrub_root"))({
+		layout = {
+			sizing = {clay.SizingGrow(), clay.SizingGrow()},
+			layoutDirection = .TopToBottom,
+		},
+		backgroundColor = clay_color(COLOR_BACKGROUND),
+	}) {
+		// --- scrub_top_bar: clip filename | output-folder field | Save ---
+		if clay.UI(clay.ID("scrub_top_bar"))({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(TOP_BAR_H)},
+				padding = {left = 10, right = 10},
+				childAlignment = {x = .Left, y = .Center},
+				childGap = 10,
+			},
+			backgroundColor = clay_color(COLOR_BAR),
+		}) {
+			if clay.UI(clay.ID("scrub_clip_name"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
+				clay.TextDynamic(scrub_basename(scrub.clip_path), {
+					textColor = clay_color(COLOR_TEXT), fontSize = 13, wrapMode = .None,
+				})
+			}
+			if clay.UI(clay.ID("top_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+			// output_box — typed path; the overlay pass draws box + text +
+			// caret (accent border while focused). Click toggles focus.
+			if clay.UI(clay.ID("output_box"))({
+				layout = {sizing = {clay.SizingFixed(OUT_FIELD_W), clay.SizingFixed(OUT_FIELD_H)}},
+				custom = {customData = rawptr(&scrub_outbox_payload)},
+			}) {}
+			// save_button — plain Clay rect, hit-tested by id in the pointer
+			// pass (same pattern as the gallery's open_button).
+			if clay.UI(clay.ID("save_button"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = 14, right = 14, top = 4, bottom = 4}},
+				backgroundColor = clay_color(COLOR_ACCENT),
+			}) {
+				clay.TextStatic("Save", {textColor = clay_color(COLOR_BACKGROUND), fontSize = 13})
+			}
+		}
+
+		// --- preview_area: current unique frame, letterboxed by the overlay ---
+		if clay.UI(clay.ID("preview_area"))({
+			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
+			custom = {customData = rawptr(&scrub_preview_payload)},
+		}) {}
+
+		// --- filmstrip_scroll: horizontal, app-owned scroll offset ---
+		if clay.UI(clay.ID("filmstrip_scroll"))({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(STRIP_H)},
+				childAlignment = {x = .Left, y = .Center}, // Clay defaults to center — pin the row left
+			},
+			clip = {horizontal = true, vertical = false, childOffset = {-scrub.strip_scroll_x, 0}},
+			backgroundColor = clay_color(COLOR_BAR),
+		}) {
+			if clay.UI(clay.ID("filmstrip_row"))({
+				layout = {
+					sizing = {clay.SizingFit(), clay.SizingFit()},
+					layoutDirection = .LeftToRight,
+					childGap = STRIP_GAP,
+					padding = {left = 10, right = 10, top = (STRIP_H - DOT_ROW_H - 2 - STRIP_TILE_H) / 2, bottom = 0},
+				},
+			}) {
+				for slot := 0; slot < n_uniq; slot += 1 {
+					payload_ptr := rawptr(&strip_payloads[slot])
+					badged := strip_payloads[slot].badged
+					if clay.UI(clay.ID_LOCAL("strip_frame", u32(slot)))({
+						layout = {
+							sizing = {clay.SizingFixed(STRIP_TILE_W), clay.SizingFixed(DOT_ROW_H + 2 + STRIP_TILE_H)},
+							layoutDirection = .TopToBottom,
+							childGap = 2,
+							childAlignment = {x = .Center, y = .Center},
+						},
+						backgroundColor = clay_color(COLOR_TILE_BG),
+					}) {
+						// badge row — the accent dot sits top-right on badged
+						// tiles (SNAP-15); an empty row keeps tiles aligned.
+						if clay.UI(clay.ID_LOCAL("badge_row"))({
+							layout = {
+								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(DOT_ROW_H)},
+								childAlignment = {x = .Right, y = .Center},
+								padding = {right = 4},
+							},
+						}) {
+							if badged {
+								if clay.UI(clay.ID_LOCAL("badge_dot"))({
+									layout = {sizing = {clay.SizingFixed(8), clay.SizingFixed(8)}},
+									backgroundColor = clay_color(COLOR_ACCENT),
+								}) {}
+							}
+						}
+						if clay.UI(clay.ID_LOCAL("strip_thumb"))({
+							layout = {sizing = {clay.SizingFixed(STRIP_TILE_W - 4), clay.SizingFixed(STRIP_TILE_H)}},
+							custom = {customData = payload_ptr},
+						}) {}
+					}
+				}
+			}
+		}
+
+		// --- scrub_status: status line, left ---
+		if clay.UI(clay.ID("scrub_status"))({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(STATUS_H)},
+				padding = {left = 10, right = 10},
+				childAlignment = {x = .Left, y = .Center},
+			},
+			backgroundColor = clay_color(COLOR_BAR),
+		}) {
+			col := COLOR_TEXT
+			if scrub.status_error != "" { col = COLOR_ERROR }
+			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = 12, wrapMode = .None})
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Pointer pass — tap strip_frame to jump, drag to scroll the strip, click
+// Save / the output field. Touch arrives as mouse events through
+// raylib/GLFW: tap = click, drag = drag-scroll — one code path (gallery
+// pattern). Runs from clay_begin_frame after EndLayout, before the draw.
+// ---------------------------------------------------------------------------
+
+// strip metrics: content width and the scroll viewport width.
+strip_metrics :: proc() -> (content_w: f32, viewport_w: f32) {
+	content_w = f32(len(scrub.uniques)) * (f32(STRIP_TILE_W) + f32(STRIP_GAP)) + 20
+	viewport_w = f32(rl.GetScreenWidth())
+	return
+}
+
+clamp_strip_scroll :: proc(x: f32) -> f32 {
+	content_w, viewport_w := strip_metrics()
+	out := x
+	if out < 0 { out = 0 }
+	if out > content_w - viewport_w { out = content_w - viewport_w }
+	return out
+}
+
+// scroll_current_into_view keeps the selected tile visible (arrow keys).
+scroll_current_into_view :: proc() {
+	if len(scrub.uniques) == 0 { return }
+	_, viewport_w := strip_metrics()
+	tile_x := f32(scrub.current_unique) * (f32(STRIP_TILE_W) + f32(STRIP_GAP)) + 10
+	if tile_x < scrub.strip_scroll_x {
+		scrub.strip_scroll_x = tile_x
+	} else if tile_x + f32(STRIP_TILE_W) > scrub.strip_scroll_x + viewport_w {
+		scrub.strip_scroll_x = tile_x + f32(STRIP_TILE_W) - viewport_w
+	}
+	scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x)
+}
+
+scrub_press_slot: int = -1
+scrub_press_pos:  rl.Vector2
+strip_dragging: bool = false
+drag_moved: bool = false
+
+scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
+	if c.view != .Scrub { return }
+	mouse := rl.GetMousePosition()
+	button_down := rl.IsMouseButtonDown(.LEFT)
+
+	// Buttons hit-tested by element id (works in every view — same pattern
+	// as the gallery's open_button / pick_folder_btn).
+	if rl.IsMouseButtonReleased(.LEFT) {
+		for i := i32(0); i < commands.length; i += 1 {
+			cmd := commands.internalArray[i]
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			if cmd.id == clay.ID("save_button").id && point_in_box(mouse, box) {
+				scrub_save_current(c)
+			}
+		}
+	}
+
+	// Output-field focus: click inside toggles; a click anywhere outside
+	// (top bar included) defocuses. Enter/Esc defocus via the key map.
+	if rl.IsMouseButtonPressed(.LEFT) {
+	 clicked_outside := true
+		for i := i32(0); i < commands.length; i += 1 {
+			cmd := commands.internalArray[i]
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			if cmd.id == clay.ID("output_box").id && point_in_box(mouse, box) {
+				scrub.output_focus = true // idempotent: clicking in keeps focus
+				clicked_outside = false
+			}
+		}
+		if clicked_outside { scrub.output_focus = false }
+	}
+
+	// Filmstrip drag-scroll + horizontal wheel (app-owned strip_scroll_x).
+	in_strip := false
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.id == clay.ID("filmstrip_scroll").id {
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			in_strip = point_in_box(mouse, box)
+			break
+		}
+	}
+	if in_strip {
+		if wheel := rl.GetMouseWheelMoveV(); wheel.x != 0 {
+			scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - wheel.x * 60)
+		}
+		if button_down {
+			if d := rl.GetMouseDelta(); d.x != 0 {
+				scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - d.x)
+				drag_moved = true
+			}
+		}
+	}
+
+	// Strip tile taps: press records the slot, release over the same slot
+	// with < 8 px of movement jumps current_unique there (drag suppresses).
+	hovered_slot := -1
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.commandType != .Custom { continue }
+		payload_ptr := cmd.renderData.custom.customData
+		if payload_ptr == nil { continue }
+		if (^i32)(payload_ptr)^ != SCRUB_PAYLOAD_MAGIC { continue }
+		sp := (^ScrubPayload)(payload_ptr)
+		if sp.slot < 0 { continue }
+		box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+		if !button_down && point_in_box(mouse, box) { hovered_slot = sp.slot }
+	}
+
+	if rl.IsMouseButtonPressed(.LEFT) {
+		scrub_press_slot = -1
+		drag_moved = false
+		if hovered_slot >= 0 {
+			scrub_press_slot = hovered_slot
+			scrub_press_pos = mouse
+			strip_dragging = in_strip
+		}
+	}
+	if rl.IsMouseButtonReleased(.LEFT) {
+		strip_dragging = false
+		if scrub_press_slot >= 0 && hovered_slot == scrub_press_slot && !drag_moved {
+			scrub_set_current(scrub_press_slot)
+		}
+		scrub_press_slot = -1
+	}
+}
+
+// scrub_set_current — jump to a unique slot (tap, arrow keys, Home/End all
+// converge here) and keep the strip scrolled to it.
+scrub_set_current :: proc(slot: int) {
+	if len(scrub.uniques) == 0 { return }
+	scrub.current_unique = min(max(slot, 0), len(scrub.uniques) - 1)
+	scroll_current_into_view()
+}
+
+// ---------------------------------------------------------------------------
+// Draw pass — scrub custom commands (preview letterbox, output field, strip
+// thumbs + selection). Dispatched from app.odin by payload magic.
+// ---------------------------------------------------------------------------
+
+draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
+	payload_ptr := command.renderData.custom.customData
+	if payload_ptr == nil { return }
+	sp := (^ScrubPayload)(payload_ptr)
+	box := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
+	if sp.slot == -1 {
+		draw_scrub_preview(box)
+	} else if sp.slot == -2 {
+		draw_scrub_output_box(c, box)
+	} else {
+		draw_strip_thumb(sp, box)
+	}
+}
+
+// draw_scrub_preview — the current unique frame, aspect-fit (letterboxed)
+// inside preview_area.
+draw_scrub_preview :: proc(box: rl.Rectangle) {
+	if len(scrub.uniques) == 0 { return }
+	t := strip_texture(scrub.current_unique)
+	if t == nil {
+		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
+		return
+	}
+	tex := t.?
+	sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+	dw := f32(tex.width)*sc
+	dh := f32(tex.height)*sc
+	dst := rl.Rectangle{box.x + (box.width - dw)/2, box.y + (box.height - dh)/2, dw, dh}
+	src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+	rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+}
+
+// draw_strip_thumb — one filmstrip tile's pixels: the unique frame's thumb
+// (aspect-fit) + the selection outline on current_unique.
+draw_strip_thumb :: proc(sp: ^ScrubPayload, box: rl.Rectangle) {
+	t := strip_texture(sp.slot)
+	if t == nil {
+		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
+	} else {
+		tex := t.?
+		sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+		dw := f32(tex.width)*sc
+		dh := f32(tex.height)*sc
+		dst := rl.Rectangle{box.x + (box.width - dw)/2, box.y + (box.height - dh)/2, dw, dh}
+		src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+		rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+	}
+	if sp.slot == scrub.current_unique {
+		rl.DrawRectangleLinesEx(rl.Rectangle{box.x - 2, box.y - 2, box.width + 4, box.height + 4}, 2, COLOR_ACCENT)
+	}
+}
+
+// draw_scrub_output_box — the output-folder field: background, typed path,
+// caret (blink; accent border while focused).
+draw_scrub_output_box :: proc(c: ^AppState, box: rl.Rectangle) {
+	rl.DrawRectangleRec(box, COLOR_TILE_BG)
+	border := COLOR_BORDER_JPG
+	if scrub.output_focus { border = COLOR_ACCENT }
+	rl.DrawRectangleLinesEx(box, 1, border)
+	font := rl.GetFontDefault()
+	path := scrub.output_field
+	if len(path) > 2000 { path = path[:2000] }
+	path_c, _ := strings.clone_to_cstring(path)
+	defer mem.free(rawptr(path_c))
+	tx := box.x + 8
+	ty := box.y + (box.height - 13) / 2
+	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, 13, 1, COLOR_TEXT)
+	if scrub.output_focus && int(rl.GetTime()*2)%2 == 0 {
+		tw := rl.MeasureTextEx(font, path_c, 13, 1).x
+		rl.DrawRectangleRec(rl.Rectangle{tx + tw + 2, box.y + 5, 2, box.height - 10}, COLOR_TEXT_DIM)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Save seam — Task 3 fills this in (button, touch, and the `s` key all
+// converge here). Task 2 keeps it a status-line placeholder so the wiring
+// (button hit-test + key map) is verifiable before the pipeline lands.
+// ---------------------------------------------------------------------------
+
+scrub_save_current :: proc(c: ^AppState) {
+	// Task 3: full-res decode → PANA APP1 splice → next-free write.
+	scrub.status_error = "save flow lands in Task 3"
+}
