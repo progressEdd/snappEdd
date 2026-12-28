@@ -1,0 +1,106 @@
+package app
+
+// snappEdd main loop (01-04): window + 60 fps + the per-frame pipeline
+// pointer → input → Clay layout → pointer pass (hover/click/scroll) → draw.
+//
+// Dev hook: `snappEdd <folder>` opens the folder directly (skips the folder
+// prompt) — used by the 01-04 task verifies before the typed-path picker
+// (Task 4) existed. The shipping entry point is the prompt screen.
+//
+// Dev hook: SNAPPEDD_SHOT=<path> saves one framebuffer screenshot after the
+// first fully-drawn frames and exits — lets the 01-04 task verifies capture
+// the gallery on boxes with no synthetic-input or compositor screenshot
+// tooling (spectacle returns black surfaces under this Wayland session).
+
+import libc "core:c/libc"
+import "core:os"
+
+import rl "vendor:raylib"
+
+// Android entry (01-06): the android subtarget runs the app through
+// core:sys/android/native_app_glue — src/android_main.odin (built only for
+// linux:android) exports the ANativeActivity_onCreate entry point the
+// bundled OdinActivity calls, and `main` then runs on a looper thread of its
+// own. The raylib window loop below is the Linux path.
+
+main :: proc() {
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		android_main()
+		return
+	}
+
+	rl.InitWindow(1280, 800, "snappEdd")
+	rl.SetWindowMinSize(640, 400)
+	rl.SetTargetFPS(60)
+	defer rl.CloseWindow()
+	rl.SetExitKey(rl.KeyboardKey.KEY_NULL) // Esc is Backspace-to-gallery / scrub-back, never "quit"
+
+	init_clay_app(1280, 800)
+	defer shutdown_clay_app()
+
+	// Initial state: folder prompt, pre-filled with the last-used folder.
+	state.view = .FolderPrompt
+	state.tile_w = ZOOM_DEFAULT
+	state.selected_index = -1
+	if last := load_prefs_last_folder(); last != "" {
+		state.prompt_path = last
+	}
+	// Dev hook: explicit folder on the command line opens straight into the
+	// gallery (task verifies; the prompt remains the shipping path).
+	if len(os.args) > 1 {
+		if err := open_folder(&state, os.args[1]); err != "" {
+			state.view = .FolderPrompt
+			state.prompt_error = err
+			state.prompt_path = os.args[1]
+		}
+	}
+
+	shot_c := libc.getenv("SNAPPEDD_SHOT")
+	frame := 0
+	for !rl.WindowShouldClose() {
+		apply_window_size()
+
+		// 1. feed raylib mouse/keyboard state into Clay's hit-test grid
+		mouse := rl.GetMousePosition()
+		update_clay_pointer(mouse, rl.IsMouseButtonDown(.LEFT))
+
+		// 2. keyboard input map (gallery / prompt / scrub)
+		handle_input(&state)
+
+		// 3. clay layout for the current view
+		commands := clay_begin_frame(&state)
+
+		// 4. pointer pass: hover / click / slider drag / wheel + drag scroll
+		//    (needs this frame's render commands; mutates state the draw pass
+		//    consumes). Scroll is app-owned — no Clay_UpdateScrollContainers:
+		//    grid_scroll_y rides in through clip.childOffset instead.
+		gallery_pointer_pass(&state, commands)
+
+		// 5. rl.BeginDrawing / clear dark background / draw clay commands
+		//    (custom payloads — thumbnails, filmstrip borders, selection,
+		//    slider knob — dispatch to the gallery overlay pass) / rl.EndDrawing
+		rl.BeginDrawing()
+		rl.ClearBackground(COLOR_BACKGROUND)
+		draw_clay_commands(&state, commands)
+		if shot_c != nil {
+			frame += 1
+			if frame >= 3 {
+				// raylib batches draw calls; switch shaders to force the pending
+				// batch to flush so the screenshot sees the whole frame (a shot
+				// taken mid-batch misses the tail of the command stream).
+				sh := rl.LoadShaderFromMemory(
+					"#version 330 core\nin vec3 vertexPosition;in vec2 vertexTexCoord;in vec4 vertexColor;uniform mat4 mproj;out vec2 fragTexCoord;out vec4 fragColor;void main(){fragTexCoord=vertexTexCoord;fragColor=vertexColor;gl_Position=mproj*vec4(vertexPosition,1.0);}",
+					"#version 330 core\nin vec2 fragTexCoord;in vec4 fragColor;out vec4 finalColor;uniform sampler2D texture0;void main(){finalColor=texture(texture0,fragTexCoord)*fragColor;}")
+				rl.BeginShaderMode(sh)
+				rl.EndShaderMode()
+				rl.UnloadShader(sh)
+				rl.TakeScreenshot(shot_c)
+				break
+			}
+		}
+		rl.EndDrawing()
+
+		// 6. consume open requests raised by clicks / Enter (MP4 only).
+		consume_open_request(&state)
+	}
+}

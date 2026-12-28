@@ -1,0 +1,34 @@
+snappEdd — third-party component notices
+=========================================
+
+snappEdd's own code is MIT licensed (see LICENSE). It links or vendors the
+following third-party components:
+
+vendor/raylib — raylib
+    Copyright (c) 2013-2026 Ramon Santamaria (@raysan5)
+    License: zlib license (see vendor/raylib/LICENSE).
+    Vendored via the official Odin vendor binding; the full raylib library
+    itself is linked from the system (nix/ffmpeg-style shared lib on Linux).
+
+vendor/clay — Clay UI
+    License: MIT (see vendor/clay/LICENSE.md).
+    Official Odin bindings plus prebuilt static libraries for the desktop
+    targets (linux/macos/windows/wasm); compiled into the app.
+
+vendor/stb — stb_image / stb_image_write
+    Author: Sean T. Barrett / nothings/stb
+    License: public domain / MIT dual (public-domain election for this
+    project). Vendored headers compiled into libstb.a by build.sh.
+
+vendor/ffmpeg-android — bundled ffmpeg (arm64-v8a shared libs)
+    License: LGPL 2.1 or later (see vendor/ffmpeg-android/LICENSE-ffmpeg.md
+    for the detailed provenance record: version, configure flags, and build
+    recipe). Bundled dynamically (not statically linked) so the LGPL
+    relink/replace requirement is met; the Android build script that
+    produces these libs is included at
+    scripts/build-ffmpeg-android.sh (see scripts/README-android.md).
+
+Odin (language toolchain, not vendored)
+    The Odin compiler used to build snappEdd is itself distributed under
+    the zlib license (see the Odin project's LICENSE). It is a build-time
+    dependency only and is not redistributed with the app.
