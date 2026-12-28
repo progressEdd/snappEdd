@@ -59,3 +59,12 @@ Ship a first runnable version of snappEdd on Linux and Android that browses Pana
 | Gallery (main screen) | Gwenview-style: breadcrumb path bar on top; thumbnail grid with filename under each tile; MP4 tiles get filmstrip borders, JPG tiles render as stills; zoom slider bottom-right; status bar "N images, M videos" bottom-left; click/tap MP4 → scrub view; keyboard navigation across the grid | functional and clean — dark theme, legible layout, sensible default window size; no animations, no branding beyond the app name |
 | Scrub view | opened clip: large frame preview center; filmstrip of deduplicated unique frames along the bottom (tap/click jumps, arrows step); most-level frames badged; save button writes `<source>_f<NNNN>.JPG` with verbatim PANA EXIF; output folder defaults to source folder, changeable | same dark functional bar; save feedback = status line, no dialogs beyond output-folder choice |
 | Folder pick | Linux: native directory dialog or typed path; Android: SAF tree picker (ACTION_OPEN_DOCUMENT_TREE + persistable permission) | functional, unstyled beyond platform default |
+
+## Skipped plans
+
+Deferred 2026-12-28 — user decision to focus on Linux desktop; Android revisited later as its own effort. Banked as todo `05-android-support-deferred`.
+
+- **01-07** (Android SAF storage + full on-device flow + signed APK) — deferred entirely; depends on 01-06.
+- **01-06** (Android NDK cross-build + bundled ffmpeg + APK) — tasks 1–2 complete and committed (arm64-v8a cross-compile, bundled LGPL ffmpeg 9.1, signed debug APK that installs/launches); task 3 (on-device decode smoke test) deferred with the Android follow-up.
+
+Pending decision: **01-08** (ship prep: nix flake, README/LICENSE, master reshape, final acceptance) is gated on 01-07 but is mostly Linux/closeout work — decide whether to proceed Linux-only or defer it alongside Android.
