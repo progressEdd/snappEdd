@@ -1,7 +1,7 @@
 package app
 
 // snappEdd main loop (01-04): window + 60 fps + the per-frame pipeline
-// pointer → scroll containers → input → Clay layout → raylib draw.
+// pointer → input → Clay layout → pointer pass (hover/click/scroll) → draw.
 //
 // Dev hook: `snappEdd <folder>` opens the folder directly (skips the folder
 // prompt) — used by the 01-04 task verifies before the typed-path picker
@@ -16,9 +16,6 @@ import libc "core:c/libc"
 import "core:os"
 
 import rl "vendor:raylib"
-// Vendored per joakin/odin-clay-raylib-example: odin compiles the C static library
-// sitting in this package directory alongside the binding (foreign import "linux/clay.a").
-import clay "local:vendor/clay"
 
 main :: proc() {
 	rl.InitWindow(1280, 800, "snappEdd")
@@ -56,22 +53,19 @@ main :: proc() {
 		mouse := rl.GetMousePosition()
 		update_clay_pointer(mouse, rl.IsMouseButtonDown(.LEFT))
 
-		// 2. scroll containers: wheel delta + drag-scrolling (touch drag
-		//    arrives as mouse drag through GLFW — one code path for both).
-		wheel := rl.GetMouseWheelMove()
-		clay.UpdateScrollContainers(true, {0, wheel * 40}, rl.GetFrameTime())
-
-		// 3. keyboard input map (gallery / prompt / scrub)
+		// 2. keyboard input map (gallery / prompt / scrub)
 		handle_input(&state)
 
-		// 4. clay layout for the current view
+		// 3. clay layout for the current view
 		commands := clay_begin_frame(&state)
 
-		// 5. pointer pass: hover / click / slider drag (needs this frame's
-		//    render commands; mutates state the draw pass consumes)
+		// 4. pointer pass: hover / click / slider drag / wheel + drag scroll
+		//    (needs this frame's render commands; mutates state the draw pass
+		//    consumes). Scroll is app-owned — no Clay_UpdateScrollContainers:
+		//    grid_scroll_y rides in through clip.childOffset instead.
 		gallery_pointer_pass(&state, commands)
 
-		// 6. rl.BeginDrawing / clear dark background / draw clay commands
+		// 5. rl.BeginDrawing / clear dark background / draw clay commands
 		//    (custom payloads — thumbnails, filmstrip borders, selection,
 		//    slider knob — dispatch to the gallery overlay pass) / rl.EndDrawing
 		rl.BeginDrawing()
@@ -95,7 +89,7 @@ main :: proc() {
 		}
 		rl.EndDrawing()
 
-		// 7. consume open requests raised by clicks / Enter (MP4 only).
+		// 6. consume open requests raised by clicks / Enter (MP4 only).
 		consume_open_request(&state)
 	}
 }

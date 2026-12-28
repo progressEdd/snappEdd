@@ -150,6 +150,10 @@ AppState :: struct {
 	// --- zoom (Task 3): tile width in px, range 96..384, default 160 ---
 	tile_w: f32,
 
+	// --- grid scroll: px from the content top (app-owned; Clay's internal
+	// scroll state is unused — ui_gallery feeds this through clip.childOffset) ---
+	grid_scroll_y: f32,
+
 	// --- folder prompt (Task 4) ---
 	prompt_path:  string, // text being typed
 	prompt_error: string, // last error shown on the prompt screen

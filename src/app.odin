@@ -154,6 +154,7 @@ open_folder :: proc(c: ^AppState, dir: string) -> string {
 	} else {
 		c.selected_index = -1
 	}
+	c.grid_scroll_y = 0 // fresh folder starts at the top
 	c.view = .Gallery
 	save_prefs_last_folder(dir) // last-used folder persists across restarts
 	return ""

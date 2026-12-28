@@ -7,3 +7,5 @@ bin/
 # stb precompiled library (01-03): build artifacts from the vendored headers
 vendor/stb/*.o
 vendor/stb/libstb.a
+# Scratch verification harnesses (01-04): stay out of the branch
+scratch/

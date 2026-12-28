@@ -137,41 +137,43 @@ grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, t
 	return
 }
 
-// grid_scroll_y returns the current vertical scroll distance (≥ 0, top = 0).
-// Clay stores scrollPosition ∈ [-(content−viewport), 0]; we flip the sign.
-grid_scroll_y :: proc() -> f32 {
-	sd := clay.GetScrollContainerData(clay.ID("grid_scroll"))
-	if !sd.found { return 0 }
-	return -sd.scrollPosition^.y
+// Scroll state is app-owned (AppState.grid_scroll_y) and fed to Clay through
+// the clip config's childOffset every frame. Clay's own scroll containers
+// only move the container under the pointer, and mutating their
+// scrollPosition between layouts is not applied to child geometry (both
+// proven with scratch/gallerydump) — so wheel, drag, and keys all drive one
+// app-owned offset instead.
+grid_scroll_y :: proc(c: ^AppState) -> f32 {
+	return c.grid_scroll_y
+}
+
+// clamp_scroll_y keeps a scroll offset inside [0, content−viewport].
+clamp_scroll_y :: proc(c: ^AppState, y: f32) -> f32 {
+	_, _, _, _, content_h, viewport_h := grid_metrics(c)
+	out := y
+	if out < 0 { out = 0 }
+	if out > content_h - viewport_h { out = content_h - viewport_h }
+	return out
 }
 
 // scroll_selection_into_view pages the grid so the selected tile is visible
 // (keyboard navigation — arrows/Home/End land here).
 scroll_selection_into_view :: proc(c: ^AppState) {
-	_, _, row_h, _, content_h, viewport_h := grid_metrics(c)
 	cols_n := grid_columns(c)
-	sd := clay.GetScrollContainerData(clay.ID("grid_scroll"))
-	if !sd.found || cols_n <= 0 { return }
+	if cols_n <= 0 { return }
+	_, _, row_h, _, _, viewport_h := grid_metrics(c)
 	row := c.selected_index / cols_n
 	tile_top := GRID_PAD + f32(row)*row_h
 	tile_bot := tile_top + row_h
-	scroll_y := grid_scroll_y()
+	scroll_y := c.grid_scroll_y
 	if tile_top < scroll_y { scroll_y = tile_top }
 	if tile_bot > scroll_y + viewport_h { scroll_y = tile_bot - viewport_h }
-	if scroll_y < 0 { scroll_y = 0 }
-	if scroll_y > content_h - viewport_h { scroll_y = content_h - viewport_h }
-	sd.scrollPosition^.y = -scroll_y
+	c.grid_scroll_y = clamp_scroll_y(c, scroll_y)
 }
 
-// scroll_by pages the grid by dy pixels (PageUp / PageDown).
+// scroll_by pages the grid by dy pixels (PageUp / PageDown, wheel, drag).
 scroll_by :: proc(c: ^AppState, dy: f32) {
-	_, _, _, _, content_h, viewport_h := grid_metrics(c)
-	sd := clay.GetScrollContainerData(clay.ID("grid_scroll"))
-	if !sd.found { return }
-	scroll_y := grid_scroll_y() + dy
-	if scroll_y < 0 { scroll_y = 0 }
-	if scroll_y > content_h - viewport_h { scroll_y = content_h - viewport_h }
-	sd.scrollPosition^.y = -scroll_y
+	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y + dy)
 }
 
 grid_columns :: proc(c: ^AppState) -> int {
@@ -187,11 +189,13 @@ build_gallery :: proc(c: ^AppState) {
 	cols, total_rows, row_h, tile_h, _, viewport_h := grid_metrics(c)
 	update_status_text(c)
 	n := len(c.entries)
+	// Zoom changes can shrink the content below the current scroll — clamp.
+	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y)
 
 	// --- virtualization window: visible rows ± one screen of margin ---
 	first_row, last_row := 0, total_rows - 1
 	if total_rows > 0 && row_h > 0 {
-		scroll_y := grid_scroll_y()
+		scroll_y := c.grid_scroll_y
 		margin_rows := max(1, int(viewport_h/row_h))
 		first_vis := max(0, int((scroll_y - GRID_PAD)/row_h))
 		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - GRID_PAD)/row_h) + 1)
@@ -236,14 +240,31 @@ build_gallery :: proc(c: ^AppState) {
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
 			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = 12, wrapMode = .None})
-			clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}})
+			// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
+			// `if clay.UI(...)` form closes an element (the binding's deferred_none);
+			// a bare statement leaves it open and the next element nests inside it —
+			// every childless element here uses the empty if-body form for that reason
+			// (scratch/clayprobe proves it).
+			if clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+			// "Pick folder…" at the right edge re-opens the folder prompt
+			// (hit-tested by id in the pointer pass — a plain Clay rect).
+			if clay.UI(clay.ID("pick_folder_btn"))({
+				layout = {
+					sizing = {clay.SizingFit(), clay.SizingFit()},
+					padding = {left = 8, right = 8, top = 3, bottom = 3},
+				},
+				backgroundColor = clay_color(COLOR_TILE_BG),
+			}) {
+				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = 11})
+			}
 		}
 
-		// grid_scroll — vertical scroll container (wheel + drag-scroll with
-		// momentum, all handled inside Clay).
+		// grid_scroll — vertical scroll container. The scroll offset is app-owned
+		// (grid_scroll_y) and rides in through clip.childOffset; wheel + drag-scroll
+		// are handled in the pointer pass (one code path for mouse and touch).
 		if clay.UI(clay.ID("grid_scroll"))({
 			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
-			clip = {horizontal = false, vertical = true},
+			clip = {horizontal = false, vertical = true, childOffset = {0, -c.grid_scroll_y}},
 		}) {
 			if clay.UI(clay.ID("thumb_grid"))({
 				layout = {
@@ -255,9 +276,9 @@ build_gallery :: proc(c: ^AppState) {
 				// Hidden rows above the window — fixed-height spacer keeps
 				// scroll geometry exact.
 				if first_row > 0 {
-					clay.UI(clay.ID("grid_spacer_top"))({
+					if clay.UI(clay.ID("grid_spacer_top"))({
 						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(f32(first_row)*row_h)}},
-					})
+					}) {}
 				}
 				for r := first_row; r <= last_row; r += 1 {
 					in_row := min(cols, n - r*cols)
@@ -280,12 +301,13 @@ build_gallery :: proc(c: ^AppState) {
 								},
 								backgroundColor = clay_color(COLOR_TILE_BG),
 							}) {
-								// tile_image — aspect-locked box; the overlay
-								// pass draws the thumbnail + borders here.
-								clay.UI(clay.ID_LOCAL("tile_image"))({
+								// tile_image — aspect-locked box; the overlay pass draws the thumbnail
+								// + borders here. Empty if-body closes the element so tile_caption lands
+								// below it (a bare statement would nest the caption inside the image box).
+								if clay.UI(clay.ID_LOCAL("tile_image"))({
 									layout = {sizing = {clay.SizingPercent(1.0), clay.SizingFixed(tile_h)}},
 									custom = {customData = payload_ptr},
-								})
+								}) {}
 								// tile_caption — filename under the tile.
 								if clay.UI(clay.ID_LOCAL("tile_caption"))({
 									layout = {sizing = {clay.SizingFit(), clay.SizingFit()}},
@@ -305,9 +327,9 @@ build_gallery :: proc(c: ^AppState) {
 				// Hidden rows below the window.
 				bottom_hidden := total_rows - 1 - last_row
 				if bottom_hidden > 0 {
-					clay.UI(clay.ID("grid_spacer_bottom"))({
+					if clay.UI(clay.ID("grid_spacer_bottom"))({
 						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(f32(bottom_hidden)*row_h)}},
-					})
+					}) {}
 				}
 			}
 		}
@@ -325,11 +347,11 @@ build_gallery :: proc(c: ^AppState) {
 			if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = 12})
 			}
-			clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}})
-			clay.UI(clay.ID("zoom_slider"))({
+			if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+			if clay.UI(clay.ID("zoom_slider"))({
 				layout = {sizing = {clay.SizingFixed(SLIDER_W), clay.SizingFixed(SLIDER_H)}},
 				custom = {customData = rawptr(&slider_payload)},
-			})
+			}) {}
 		}
 	}
 }
@@ -346,11 +368,43 @@ point_in_box :: proc(p: rl.Vector2, b: rl.Rectangle) -> bool {
 // selected_index with keyboard selection, a click on an MP4 tile raises the
 // open request (a JPG click only selects — SNAP-01), and the slider drags
 // tile width live. Touch arrives here as mouse events through raylib/GLFW —
-// tap = click, drag = Clay's drag-scroll: one code path for both input types.
+// tap = click, drag = drag-scroll (scroll_by): one code path for both input types.
 gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
+	// Buttons are plain Clay rects, hit-tested by element id (works in every
+	// view: Open on the prompt, "Pick folder…" in the breadcrumb).
+	if rl.IsMouseButtonReleased(.LEFT) {
+		mouse := rl.GetMousePosition()
+		for i := i32(0); i < commands.length; i += 1 {
+			cmd := commands.internalArray[i]
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			if cmd.id == clay.ID("open_button").id && point_in_box(mouse, box) {
+				prompt_submit(c)
+			}
+			if cmd.id == clay.ID("pick_folder_btn").id && point_in_box(mouse, box) {
+				pick_folder_action(c)
+			}
+		}
+	}
 	if c.view != .Gallery { return }
 	mouse := rl.GetMousePosition()
 	button_down := rl.IsMouseButtonDown(.LEFT)
+
+	// Wheel + drag scrolling — app-owned grid_scroll_y (see scroll_by). Touch
+	// drag arrives as a mouse drag through raylib/GLFW: one code path for both
+	// input types. A drag past the 8 px click threshold below suppresses the
+	// tile click, so dragging and clicking coexist.
+	in_grid := mouse.y >= BREADCRUMB_H && mouse.y < f32(rl.GetScreenHeight()) - BOTTOM_BAR_H
+	if in_grid {
+		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
+			_, _, row_h, _, _, _ := grid_metrics(c)
+			scroll_by(c, -wheel * 3 * row_h) // three rows per notch
+		}
+		if button_down {
+			if d := rl.GetMouseDelta(); d.y != 0 {
+				scroll_by(c, -d.y)
+			}
+		}
+	}
 
 	hovered := -1
 	for i := i32(0); i < commands.length; i += 1 {
@@ -442,9 +496,14 @@ draw_custom_command :: proc(c: ^AppState, command: clay.RenderCommand) {
 		draw_tile(c, (^TileInfo)(payload_ptr), box)
 	case .Slider:
 		draw_slider(c, box)
-	case .PromptBox, .OpenButton, .None:
-		// Task 4 renders the prompt input box + button; unused slots draw
-		// nothing (the tile background Clay already drew shows through).
+	case .PromptBox:
+		// The folder prompt's typed path + caret. Drawn here — inside
+		// BeginDrawing, in command order. NOT in the pointer pass, which runs
+		// before BeginDrawing/ClearBackground and whose draws are erased.
+		draw_prompt_box(c, box)
+	case .OpenButton, .None:
+		// Unused slots draw nothing (the tile background Clay already drew
+		// shows through).
 	}
 }
 
@@ -527,18 +586,160 @@ draw_slider :: proc(c: ^AppState, box: rl.Rectangle) {
 }
 
 // ---------------------------------------------------------------------------
-// Keyboard input (plan Task 4 wires the full map; Task 3 ships the gallery
-// pointer path only — keyboard lands in the Task 4 commit)
+// Keyboard input (plan 01-04 Task 4). The polling procs below drain raylib's
+// key/char queues and dispatch to pure seams (gallery_key_action,
+// prompt_key_action, prompt_submit) — the scratch harness drives the seams
+// directly so the map is verifiable without synthetic input tooling.
 // ---------------------------------------------------------------------------
 
-handle_gallery_input :: proc(c: ^AppState) {
-	// Task 4: arrow/Home/End/PageUp/PageDown movement, Enter opens the
-	// selected MP4, +/− zoom. The pure seam (gallery_key_action) lands there.
+// select_index — clamp an absolute index into the grid and scroll it into view.
+select_index :: proc(c: ^AppState, i: int) {
+	if len(c.entries) == 0 {
+		c.selected_index = -1
+		return
+	}
+	c.selected_index = min(max(i, 0), len(c.entries) - 1)
+	scroll_selection_into_view(c)
 }
 
-// handle_prompt_input — Task 4 wires the typed-path input (chars, backspace,
-// Enter → open_folder, error status). Task 3 ships the screen only.
+// zoom_step — +/- key zoom: one ZOOM_STEP px toward ZOOM_MIN/ZOOM_MAX.
+zoom_step :: proc(c: ^AppState, dir: int) {
+	c.tile_w = min(max(c.tile_w + f32(dir)*f32(ZOOM_STEP), f32(ZOOM_MIN)), f32(ZOOM_MAX))
+}
+
+// enter_open_selected — Enter on the selection: MP4 raises the open request,
+// JPG is a no-op (SNAP-01: stills never open, never get written).
+enter_open_selected :: proc(c: ^AppState) {
+	if c.selected_index < 0 || c.selected_index >= len(c.entries) { return }
+	e := c.entries[c.selected_index]
+	if e.kind == .MP4 {
+		c.open_request = e.path
+	}
+}
+
+// gallery_key_action — one keyboard event → gallery state change (pure seam).
+// Arrows are column-aware across the wrapped grid; PageUp/PageDown move a
+// whole screen of rows; Home/End jump to first/last entry.
+gallery_key_action :: proc(c: ^AppState, key: rl.KeyboardKey) {
+	cols, _, row_h, _, _, viewport_h := grid_metrics(c)
+	#partial switch key {
+	case .LEFT:
+		select_index(c, c.selected_index - 1)
+	case .RIGHT:
+		select_index(c, c.selected_index + 1)
+	case .UP:
+		select_index(c, c.selected_index - cols)
+	case .DOWN:
+		select_index(c, c.selected_index + cols)
+	case .HOME:
+		select_index(c, 0)
+	case .END:
+		select_index(c, len(c.entries) - 1)
+	case .PAGE_UP, .PAGE_DOWN:
+		rows_page := max(1, int(viewport_h / row_h))
+		step := cols * rows_page
+		if key == .PAGE_UP {
+			select_index(c, c.selected_index - step)
+		} else {
+			select_index(c, c.selected_index + step)
+		}
+	case .ENTER:
+		enter_open_selected(c)
+	case .MINUS:
+		zoom_step(c, -1)
+	case .EQUAL:
+		zoom_step(c, +1)
+	case:
+	}
+}
+
+handle_gallery_input :: proc(c: ^AppState) {
+	for {
+		k := rl.GetKeyPressed()
+		if k == .KEY_NULL { break }
+		gallery_key_action(c, k)
+	}
+}
+
+// prompt_key_action — Backspace trims the typed path, Enter submits.
+prompt_key_action :: proc(c: ^AppState, key: rl.KeyboardKey) {
+	#partial switch key {
+	case .BACKSPACE:
+		if len(c.prompt_path) > 0 {
+			c.prompt_path = c.prompt_path[:len(c.prompt_path) - 1]
+		}
+	case .ENTER:
+		prompt_submit(c)
+	case:
+	}
+}
+
+// prompt_submit — Open button / Enter: empty or invalid path shows the error
+// in the status label and keeps the app running; a good path opens the gallery
+// and persists the folder (open_folder writes the prefs file).
+prompt_submit :: proc(c: ^AppState) {
+	p := strings.trim_space(c.prompt_path)
+	if p == "" {
+		c.prompt_error = "no folder path — type one, then press Open"
+		return
+	}
+	if err := open_folder(c, p); err != "" {
+		c.prompt_error = err
+	} else {
+		c.prompt_error = ""
+		c.prompt_path = p
+	}
+}
+
+// pick_folder_action — "Pick folder…": back to the prompt, pre-filled with
+// the current folder.
+pick_folder_action :: proc(c: ^AppState) {
+	if c.folder != "" { c.prompt_path = c.folder }
+	c.prompt_error = ""
+	c.view = .FolderPrompt
+}
+
+// prompt_type_char — one typed character into the path (ASCII v1).
+prompt_type_char :: proc(c: ^AppState, ch: rune) {
+	if ch < 32 || ch >= 127 { return }
+	buf := [1]u8{u8(ch)}
+	// this Odin dialect only concatenates constants with `+` — go via strings
+	c.prompt_path, _ = strings.concatenate({c.prompt_path, string(buf[:])})
+}
+
 handle_prompt_input :: proc(c: ^AppState) {
+	// typed characters (ASCII v1; GLFW delivers them through GetCharPressed)
+	for {
+		ch := rl.GetCharPressed()
+		if ch == 0 { break }
+		prompt_type_char(c, ch)
+	}
+	for {
+		k := rl.GetKeyPressed()
+		if k == .KEY_NULL { break }
+		prompt_key_action(c, k)
+	}
+}
+
+// draw_prompt_box — the prompt box's full chrome: background, the typed
+// path, and a blinking caret. Called from the draw pass
+// (draw_custom_command) on the PromptBox custom command — inside
+// BeginDrawing, so it actually reaches the screen.
+draw_prompt_box :: proc(c: ^AppState, box: rl.Rectangle) {
+	rl.DrawRectangleRec(box, COLOR_TILE_BG)
+	font := rl.GetFontDefault()
+	path := c.prompt_path
+	if len(path) > 4000 { path = path[:4000] }
+	path_c, _ := strings.clone_to_cstring(path)
+	defer mem.free(rawptr(path_c))
+	tx := box.x + 8
+	ty := box.y + (box.height - 14) / 2
+	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, 14, 1, COLOR_TEXT)
+	// caret — 2 Hz blink, one line-height tall inside the box
+	if int(rl.GetTime()*2)%2 == 0 {
+		tw := rl.MeasureTextEx(font, path_c, 14, 1).x
+		rl.DrawRectangleRec(rl.Rectangle{tx + tw + 2, box.y + 8, 2, box.height - 16}, COLOR_TEXT_DIM)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -558,11 +759,34 @@ build_folder_prompt :: proc(c: ^AppState) {
 	}) {
 		clay.TextStatic("snappEdd", {textColor = clay_color(COLOR_TEXT), fontSize = 40})
 		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = 14})
+		// prompt_box — typed path; the overlay pass draws the whole box
+		// (background + text + caret). No Clay backgroundColor: Clay emits the
+		// custom command BEFORE the element's background rect, so a Clay-drawn
+		// background would cover the typed text — the overlay owns all of it.
+		// Empty if-body closes the element so open_button / prompt_status are
+		// siblings below (a bare statement would nest them inside the box).
+		if clay.UI(clay.ID("prompt_box"))({
+			layout = {
+				sizing = {clay.SizingFixed(520), clay.SizingFixed(34)},
+				padding = {left = 8, right = 8},
+			},
+			custom = {customData = rawptr(&promptbox_payload)},
+		}) {}
+		// open_button — click or Enter submits the typed path.
+		if clay.UI(clay.ID("open_button"))({
+			layout = {
+				sizing = {clay.SizingFit(), clay.SizingFit()},
+				padding = {left = 18, right = 18, top = 6, bottom = 6},
+			},
+			backgroundColor = clay_color(COLOR_ACCENT),
+		}) {
+			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = 13})
+		}
 		if clay.UI(clay.ID("prompt_status"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 			status := c.prompt_error
 			col := COLOR_ERROR
 			if status == "" {
-				status = "typed-path input lands in Task 4 — launch with a folder argument for now"
+				status = "type a folder path, then press Open or Enter"
 				col = COLOR_TEXT_DIM
 			}
 			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = 12})
