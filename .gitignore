@@ -3,3 +3,7 @@ bin/
 
 # Logs
 *.log
+
+# stb precompiled library (01-03): build artifacts from the vendored headers
+vendor/stb/*.o
+vendor/stb/libstb.a

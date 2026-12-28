@@ -14,7 +14,7 @@ mkdir -p bin
 
 if [ -z "${SNAPPEDD_NIX_SHELL:-}" ] && [ -e /etc/NIXOS ]; then
 	export SNAPPEDD_NIX_SHELL=1
-	exec nix-shell -p raylib ffmpeg --run "./build.sh $*"
+	exec nix-shell -p raylib ffmpeg clang --run "./build.sh $*"
 fi
 
 # Local collections: raylib from the vendored official Odin vendor binding,
@@ -24,6 +24,18 @@ fi
 # ffmpeg link flags for the decode layer (src/decode.odin): the nix-shell
 # wrapper supplies the -L search paths; these supply the library names.
 FFMPEG_LINK_FLAGS="-lavformat -lavcodec -lswscale -lavutil"
+
+# stb static library (01-03 Task 1): Odin dev-2026-12 refuses foreign
+# imports of .h/.c sources ("you must precompile the library and link
+# against that"), so compile the two implementation TUs into libstb.a —
+# the same precompiled-library pattern vendor/clay uses. Rebuilt only when
+# a vendored header is newer than the archive.
+STB_LIB="vendor/stb/libstb.a"
+if [ ! -f "$STB_LIB" ] || [ vendor/stb/stb_image.h -nt "$STB_LIB" ] || [ vendor/stb/stb_image_write.h -nt "$STB_LIB" ]; then
+	"${CC:-cc}" -O2 -c vendor/stb/stb_image_impl.c       -o vendor/stb/stb_image_impl.o
+	"${CC:-cc}" -O2 -c vendor/stb/stb_image_write_impl.c -o vendor/stb/stb_image_write_impl.o
+	ar rcs "$STB_LIB" vendor/stb/stb_image_impl.o vendor/stb/stb_image_write_impl.o
+fi
 
 odin build src -out:bin/snappEdd -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS" "$@"
 
