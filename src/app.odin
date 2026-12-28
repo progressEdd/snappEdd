@@ -111,3 +111,64 @@ draw_clay_commands :: proc(commands: clay.ClayArray(clay.RenderCommand)) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Preview-strip cache (01-02 Task 3)
+// ---------------------------------------------------------------------------
+
+// Clips retained before the oldest-inserted preview strip is evicted. Each
+// strip is the whole clip (~30 frames) at the requested width, so the cap
+// bounds decode-cache memory (8 clips at 720px is a few hundred MB).
+PREVIEW_CACHE_CAP :: 8
+
+// Decode-once cache keyed by clip path. The gallery thumbnails (01-04) and the
+// scrub view (01-05) request the same clip repeatedly; preview_for guarantees a
+// clip is decoded at most once per session. v1 eviction is insertion-order
+// (FIFO): beyond the cap the oldest-inserted clip is dropped and its buffers
+// freed.
+//
+// v1 caveat: a returned strip is owned by the cache — consume it before making
+// further preview_for calls that could evict (and free) it.
+PreviewCache :: struct {
+	entries: map[string][]Frame, // key: clip path; value: decode_clip_preview result
+	order:   [dynamic]string,    // insertion order; front = oldest (evicted first)
+}
+
+// preview_for returns the cached preview strip for clip_path, decoding on the
+// first request (decode-on-miss). Repeated calls for the same path return the
+// identical backing slice (no re-decode) — machine-checked by `decodedump cache`.
+preview_for :: proc(c: ^PreviewCache, clip_path: string, width: i32 = 720) -> []Frame {
+	if c.entries == nil {
+		c.entries = make(map[string][]Frame)
+	}
+	// Cache hit — identical backing slice, no decode.
+	if frames, ok := c.entries[clip_path]; ok {
+		return frames
+	}
+	// Decode-on-miss.
+	frames, err := decode_clip_preview(clip_path, width)
+	if err != "" {
+		return nil
+	}
+	c.entries[clip_path] = frames
+	append(&c.order, clip_path)
+	// Evict oldest-inserted beyond the cap (insertion-order LRU, v1).
+	for len(c.order) > PREVIEW_CACHE_CAP {
+		oldest := c.order[0]
+		if old, ok := c.entries[oldest]; ok {
+			for i := 0; i < len(old); i += 1 {
+				delete(old[i].rgb)
+			}
+			delete(old)
+			delete(c.entries[oldest])
+		}
+		// Rebuild order without the front (cap is tiny; eviction is rare).
+		trimmed := make([dynamic]string, 0, PREVIEW_CACHE_CAP)
+		for i := 1; i < len(c.order); i += 1 {
+			append(&trimmed, c.order[i])
+		}
+		delete(c.order)
+		c.order = trimmed
+	}
+	return frames
+}

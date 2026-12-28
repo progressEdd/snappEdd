@@ -7,6 +7,7 @@ package main
 //   decodedump preview <clip> <width>   # decode whole clip, print frame stats
 //   decodedump full    <clip> <index>   # decode one native-res frame, print stats
 //   decodedump raw     <clip> <width>   # dump all frames' RGB24 bytes to stdout
+//   decodedump cache   <clip> <width>   # verify preview_for decode-once caching
 //
 // `raw` exists so the output can be byte-compared against the ffmpeg CLI
 // reference (see 01-02-PLAN.md Task 2).
@@ -26,6 +27,7 @@ usage :: proc() {
 	fmt.eprintln("  decodedump preview <clip> <width>")
 	fmt.eprintln("  decodedump full    <clip> <index>")
 	fmt.eprintln("  decodedump raw     <clip> <width>")
+	fmt.eprintln("  decodedump cache   <clip> <width>")
 	os.exit(2)
 }
 
@@ -90,6 +92,20 @@ cmd_raw :: proc(clip_path: string, width: i32) {
 	}
 }
 
+// decodedump cache <clip> <width> — verify preview_for decode-once caching: two
+// calls for the same path must return the identical backing slice (no second
+// decode). Prints frames + size + whether slice identity holds.
+cmd_cache :: proc(clip_path: string, width: i32) {
+	cache := app.PreviewCache{}
+	a := app.preview_for(&cache, clip_path, width)
+	b := app.preview_for(&cache, clip_path, width)
+	if len(a) == 0 do fail("cache: no frames decoded")
+	identity := len(b) == len(a) && &a[0] == &b[0]
+	fmt.printf("cache: frames=%d size=%dx%d identity=%v\n",
+		len(a), a[0].width, a[0].height, identity)
+	if !identity do fail("cache: second call re-decoded (slice identity lost)")
+}
+
 parse_i32 :: proc(s: string) -> i32 {
 	v, ok := strconv.parse_int(s, 10)
 	if !ok do fail(fmt.aprintf("not an integer: %s", s))
@@ -110,6 +126,9 @@ main :: proc() {
 	} else if mode == "raw" {
 		if len(args) < 4 do usage()
 		cmd_raw(args[2], parse_i32(args[3]))
+	} else if mode == "cache" {
+		if len(args) < 4 do usage()
+		cmd_cache(args[2], parse_i32(args[3]))
 	} else {
 		usage()
 	}
