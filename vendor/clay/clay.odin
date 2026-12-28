@@ -2,7 +2,11 @@ package clay
 
 import "core:c"
 
-when ODIN_OS == .Windows {
+when ODIN_PLATFORM_SUBTARGET == .Android {
+	// Android (01-06): arm64 static lib built by build.sh from clay.h with
+	// the NDK clang (ODIN_OS stays .Linux on the android subtarget).
+	foreign import Clay "android/clay.a"
+} else when ODIN_OS == .Windows {
 	foreign import Clay "windows/clay.lib"
 } else when ODIN_OS == .Linux {
 	foreign import Clay "linux/clay.a"

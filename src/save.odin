@@ -12,7 +12,9 @@ package app
 // stb bindings: Odin dev-2026-12 refuses foreign imports of .h/.c sources,
 // so build.sh precompiles the vendored implementation TUs into
 // vendor/stb/libstb.a and we import that archive — the same
-// precompiled-library pattern vendor/clay uses. Signatures below match the
+// precompiled-library pattern vendor/clay uses. Android (01-06) imports the
+// arm64 archive built by build.sh from the same sources.
+// Signatures below match the
 // vendored headers exactly (stb_image_write.h master, 2026):
 //   int stbi_write_jpg_to_func(stbi_write_func *func, void *context,
 //                              int x, int y, int comp, const void *data,
@@ -26,7 +28,11 @@ import "core:os"
 
 JPEG_QUALITY :: 95 // near-camera quality; EXIF carries the truth, pixels stay clean
 
-foreign import stb_w "../vendor/stb/libstb.a"
+when ODIN_PLATFORM_SUBTARGET == .Android {
+	foreign import stb_w "../vendor/stb/android/libstb.a"
+} else {
+	foreign import stb_w "../vendor/stb/libstb.a"
+}
 foreign stb_w {
 	stbi_write_jpg_to_func :: proc "c" (
 		func: proc "c" (user_ctx: rawptr, data: rawptr, size: i32) -> i32,
@@ -34,7 +40,11 @@ foreign stb_w {
 	) -> i32 ---
 }
 
-foreign import stb_r "../vendor/stb/libstb.a"
+when ODIN_PLATFORM_SUBTARGET == .Android {
+	foreign import stb_r "../vendor/stb/android/libstb.a"
+} else {
+	foreign import stb_r "../vendor/stb/libstb.a"
+}
 foreign stb_r {
 	stbi_load       :: proc "c" (filename: cstring, x, y, comp_in: ^i32, req: i32) -> ^u8 ---
 	stbi_image_free :: proc "c" (data: rawptr) ---

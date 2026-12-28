@@ -17,7 +17,18 @@ import "core:os"
 
 import rl "vendor:raylib"
 
+// Android entry (01-06): the android subtarget runs the app through
+// core:sys/android/native_app_glue — src/android_main.odin (built only for
+// linux:android) exports the ANativeActivity_onCreate entry point the
+// bundled OdinActivity calls, and `main` then runs on a looper thread of its
+// own. The raylib window loop below is the Linux path.
+
 main :: proc() {
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		android_main()
+		return
+	}
+
 	rl.InitWindow(1280, 800, "snappEdd")
 	rl.SetWindowMinSize(640, 400)
 	rl.SetTargetFPS(60)

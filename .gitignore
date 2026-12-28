@@ -9,3 +9,11 @@ vendor/stb/*.o
 vendor/stb/libstb.a
 # Scratch verification harnesses (01-04): stay out of the branch
 scratch/
+
+# Android cross-build artifacts (01-06): rebuilt by build.sh android /
+# scripts/build-raylib-android.sh from the vendored sources + NDK.
+vendor/clay/android/
+vendor/stb/android/
+vendor/raylib/android/
+# Debug signing key (01-06 Task 3): personal sideload key, never committed.
+keys/
