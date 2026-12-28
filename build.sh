@@ -44,3 +44,7 @@ odin build src -out:bin/snappEdd -collection:vendor=vendor -collection:local=. -
 # Note: importing src pulls in the raylib/clay imports of main.odin/app.odin,
 # so this binary links them too — but it never opens a window (headless).
 odin build src/cmd/decodedump -out:bin/decodedump -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
+
+# EXIF lift harness (01-03 Task 2). Imports src for find_pana_app1 /
+# find_jpeg_app1 / read_whole_file; same collections + link flags.
+odin build src/cmd/exifdump -out:bin/exifdump -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
