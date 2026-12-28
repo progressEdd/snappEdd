@@ -1,8 +1,9 @@
 snappEdd — third-party component notices
 =========================================
 
-snappEdd's own code is MIT licensed (see LICENSE). It links or vendors the
-following third-party components:
+snappEdd's own code is licensed under the GNU General Public License,
+version 2 (see LICENSE). It links or vendors the following third-party
+components:
 
 vendor/raylib — raylib
     Copyright (c) 2013-2026 Ramon Santamaria (@raysan5)
