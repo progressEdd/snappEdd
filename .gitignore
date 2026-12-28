@@ -20,3 +20,6 @@ keys/
 
 # Bundle assembly dir for `odin bundle android` (rebuilt by ./build.sh apk)
 android-bundle/
+
+# Nix flake build artifact (01-08)
+result
