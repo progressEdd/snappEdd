@@ -1,9 +1,36 @@
 package app
 
+// App wiring (01-04): state ownership, the per-frame pipeline (pointer →
+// scroll containers → Clay layout → raylib draw), keyboard input map, prefs
+// persistence, and the scrub-view stub (filled in by 01-05).
+//
+// View stack: FolderPrompt → Gallery → Scrub. Only MP4s open (into the scrub
+// stub); camera JPGs are display-only and are never written to anywhere in
+// this app (JPEG writes go exclusively through save_frame_jpeg in save.odin,
+// used by the 01-03 pipeline — nothing in the gallery touches it).
+
 import "core:c"
+import "core:fmt"
+import "core:os"
+import "core:strings"
 
 import rl "vendor:raylib"
 import clay "local:vendor/clay"
+
+// ---------------------------------------------------------------------------
+// Theme (plan 01-04 Task 3: dark theme)
+// ---------------------------------------------------------------------------
+
+COLOR_BACKGROUND :: rl.Color{18, 18, 18, 255} // bg {18,18,18}
+COLOR_BAR        :: rl.Color{28, 28, 28, 255} // bars {28,28,28}
+COLOR_TEXT       :: rl.Color{220, 220, 220, 255}
+
+// App state is owned here; the gallery view (ui_gallery.odin) reads/mutates it.
+state: AppState
+
+// ---------------------------------------------------------------------------
+// Clay bootstrapping
+// ---------------------------------------------------------------------------
 
 // App state (view stack: gallery/scrub) — grows in 01-04/01-05.
 clay_memory: []u8
@@ -48,28 +75,19 @@ update_clay_pointer :: proc(position: rl.Vector2, pointer_down: bool) {
 	clay.SetPointerState({position.x, position.y}, pointer_down)
 }
 
-clay_begin_frame :: proc() -> clay.ClayArray(clay.RenderCommand) {
+// clay_begin_frame lays out the element tree for the current view and returns
+// Clay's render commands. Gallery / folder-prompt / scrub trees live in
+// ui_gallery.odin.
+clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 	clay.BeginLayout()
-
-	// Root element named "snapped_root" containing one element named "app_title"
-	// with text "snappEdd".
-	if clay.UI(clay.ID("snapped_root"))({
-		layout = {
-			sizing          = {clay.SizingGrow(), clay.SizingGrow()},
-			layoutDirection = .TopToBottom,
-			childAlignment  = {x = .Center, y = .Center},
-		},
-	}) {
-		if clay.UI(clay.ID("app_title"))({
-			layout = {sizing = {clay.SizingFit(), clay.SizingFit()}},
-		}) {
-			clay.Text("snappEdd", {
-				textColor = clay.Color{230, 230, 230, 255},
-				fontSize  = 48,
-			})
-		}
+	switch c.view {
+	case .Gallery:
+		build_gallery(c)
+	case .FolderPrompt:
+		build_folder_prompt(c)
+	case .Scrub:
+		build_scrub_stub(c)
 	}
-
 	return clay.EndLayout(rl.GetFrameTime())
 }
 
@@ -77,8 +95,11 @@ clay_to_rl_color :: proc(color: clay.Color) -> rl.Color {
 	return rl.Color{u8(color[0]), u8(color[1]), u8(color[2]), u8(color[3])}
 }
 
-// Draw the Clay render commands with raylib.
-draw_clay_commands :: proc(commands: clay.ClayArray(clay.RenderCommand)) {
+// Draw the Clay render commands with raylib. Custom commands (tiles, slider,
+// prompt box, buttons) dispatch to ui_gallery.odin's overlay pass — it draws
+// thumbnails, filmstrip borders, selection outlines, and the slider knob so
+// scissor state and payload travel together in one walk.
+draw_clay_commands :: proc(st: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
 	font := rl.GetFontDefault()
 	for i := i32(0); i < commands.length; i += 1 {
 		command := commands.internalArray[i]
@@ -106,10 +127,127 @@ draw_clay_commands :: proc(commands: clay.ClayArray(clay.RenderCommand)) {
 			rl.BeginScissorMode(c.int(bounds.x), c.int(bounds.y), c.int(bounds.width), c.int(bounds.height))
 		case .ScissorEnd:
 			rl.EndScissorMode()
-		case .None, .Border, .Image, .OverlayColorStart, .OverlayColorEnd, .Custom:
-			// Not drawn in the skeleton; later plans add borders/images/overlays.
+		case .Custom:
+			draw_custom_command(st, command)
+		case .None, .Border, .Image, .OverlayColorStart, .OverlayColorEnd:
+			// Borders/images/overlays: skeleton-only for now (01-04 draws its
+			// borders in the overlay pass instead).
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Folder open (shared by the prompt screen, the argv hook, and prefs restore)
+// ---------------------------------------------------------------------------
+
+// open_folder scans dir into the app state and switches to the gallery on
+// success. On failure it returns the error text and leaves the app running
+// (the prompt screen shows it in the status label — plan Task 4).
+open_folder :: proc(c: ^AppState, dir: string) -> string {
+	entries, err := scan_folder(dir)
+	if err != "" { return err }
+	c.folder = dir
+	c.entries = entries
+	c.image_count, c.video_count = counts(entries)
+	if len(entries) > 0 {
+		c.selected_index = 0
+	} else {
+		c.selected_index = -1
+	}
+	c.view = .Gallery
+	save_prefs_last_folder(dir) // last-used folder persists across restarts
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Prefs (~/.config/snappEdd/prefs — one-line last-used folder path)
+// ---------------------------------------------------------------------------
+
+prefs_path :: proc() -> string {
+	home, err := os.user_home_dir(context.allocator)
+	if err != nil { return "" }
+	defer delete(home)
+	p, _ := os.join_path([]string{home, ".config", "snappEdd", "prefs"}, context.allocator)
+	return p
+}
+
+// load_prefs_last_folder returns the persisted last-used folder ("", if none).
+load_prefs_last_folder :: proc() -> string {
+	p := prefs_path()
+	if p == "" { return "" }
+	f, err := os.open(p)
+	if err != nil { return "" }
+	defer os.close(f)
+	buf := make([]u8, 4096) // one-line path; 4 KiB is generous
+	defer delete(buf)
+	n, _ := os.read(f, buf)
+	if n <= 0 { return "" }
+	return strings.trim_space(strings.clone(string(buf[:n]), context.allocator))
+}
+
+// save_prefs_last_folder writes the one-line prefs file, creating the config
+// directory if needed. Failure is silent — a read-only config must not kill
+// the app.
+save_prefs_last_folder :: proc(dir: string) {
+	p := prefs_path()
+	if p == "" { return }
+	// Ensure <home>/.config/snappEdd exists (make_directory_all is idempotent).
+	cfg_dir := p[:len(p) - len("/prefs")]
+	os.make_directory_all(cfg_dir)
+	f, err := os.open(p, {.Write, .Create, .Trunc})
+	if err != nil { return }
+	defer os.close(f)
+	os.write_string(f, dir)
+	os.write_string(f, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard input map (plan 01-04 Task 4; the same map drives the scrub view
+// in 01-05). Gallery actions live in ui_gallery.odin.
+// ---------------------------------------------------------------------------
+
+handle_input :: proc(c: ^AppState) {
+	switch c.view {
+	case .FolderPrompt:
+		handle_prompt_input(c)
+	case .Gallery:
+		handle_gallery_input(c)
+	case .Scrub:
+		handle_scrub_input(c)
+	}
+}
+
+handle_scrub_input :: proc(c: ^AppState) {
+	// Esc / Backspace: back to gallery (the scrub view itself is 01-05).
+	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
+		c.view = .Gallery
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Main-loop helpers
+// ---------------------------------------------------------------------------
+
+// consume_open_request transitions Gallery → Scrub when a click/Enter raised
+// an open request on an MP4. JPGs never raise one (enforced in the gallery).
+consume_open_request :: proc(c: ^AppState) {
+	if c.open_request != "" {
+		c.scrub_path = c.open_request
+		c.open_request = ""
+		c.view = .Scrub
+	}
+}
+
+// apply_window_size keeps Clay's layout dimensions in sync with the window.
+apply_window_size :: proc() {
+	clay.SetLayoutDimensions({f32(rl.GetScreenWidth()), f32(rl.GetScreenHeight())})
+}
+
+// scrub_stub_path — basename of the open clip, for the stub's title.
+scrub_basename :: proc(path: string) -> string {
+	i := len(path)
+	for i > 0 && path[i-1] != '/' { i -= 1 }
+	return path[i:]
 }
 
 // ---------------------------------------------------------------------------
