@@ -11,9 +11,10 @@ vendor/raylib — raylib
     Vendored via the official Odin vendor binding; the full raylib library
     itself is linked from the system (nix/ffmpeg-style shared lib on Linux).
 
-vendor/clay — Clay UI
-    License: MIT (see vendor/clay/LICENSE.md).
-    Official Odin bindings plus prebuilt static libraries for the desktop
+vendor/clay — Clay UI (upstream: https://github.com/nicbarker/clay)
+    License: zlib (see vendor/clay/LICENSE.md).
+    Official Odin bindings (with a local Android foreign-import branch
+    added to clay.odin) plus prebuilt static libraries for the desktop
     targets (linux/macos/windows/wasm); compiled into the app.
 
 vendor/stb — stb_image / stb_image_write

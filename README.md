@@ -108,7 +108,7 @@ the filmstrip, drag the slider to zoom, and tap the on-screen buttons
 | Component | License | Notes |
 | --- | --- | --- |
 | [raylib](https://www.raylib.com) | zlib | vendored via the official Odin binding (`vendor/raylib`) |
-| [Clay UI](https://github.com/filecoin-project/clay) | MIT | official Odin bindings + prebuilt static lib (`vendor/clay`) |
+| [Clay UI](https://github.com/nicbarker/clay) | zlib | official Odin bindings + prebuilt static lib (`vendor/clay`) |
 | [stb_image / stb_image_write](https://github.com/nothings/stb) | public domain | JPEG decode/encode (`vendor/stb`) |
 | [Odin](https://github.com/odin-lang/Odin) | zlib | language toolchain (not vendored) |
 | ffmpeg | LGPL 2.1+ | linked dynamically on Linux; bundled dynamically on Android with the build script included (`scripts/build-ffmpeg-android.sh`, provenance in `vendor/ffmpeg-android/LICENSE-ffmpeg.md`) |
