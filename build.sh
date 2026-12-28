@@ -48,3 +48,7 @@ odin build src/cmd/decodedump -out:bin/decodedump -collection:vendor=vendor -col
 # EXIF lift harness (01-03 Task 2). Imports src for find_pana_app1 /
 # find_jpeg_app1 / read_whole_file; same collections + link flags.
 odin build src/cmd/exifdump -out:bin/exifdump -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
+
+# Saved-frame smoke harness (01-03 Task 4; also the 01-07 on-device check).
+# decode → PANA lift → encode/splice → name → write, one command.
+odin build src/cmd/savesmoke -out:bin/savesmoke -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
