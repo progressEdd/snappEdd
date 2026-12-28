@@ -14,12 +14,14 @@ cd "$(dirname "$0")"
 mkdir -p bin
 
 # ---------------------------------------------------------------------------
-# Android cross-build (01-06 Task 1): Odin's -subtarget:android, arm64-v8a
-# only for v1. No nix-shell wrap — the Android toolchain is the NDK
+# Android cross-build (01-06): Odin's -subtarget:android, arm64-v8a only for
+# v1. `android` builds the shared lib; `apk` additionally bundles the signed
+# debug APK. No nix-shell wrap — the Android toolchain is the NDK
 # (ODIN_ANDROID_NDK), and every dependency (raylib, clay, stb, ffmpeg) is a
 # prebuilt arm64 artifact under vendor/ (see scripts/README-android.md).
 # ---------------------------------------------------------------------------
-if [ "${1:-}" = "android" ]; then
+if [ "${1:-}" = "android" ] || [ "${1:-}" = "apk" ]; then
+	MODE="$1"
 	shift
 	ABI="${1:-arm64}" # v1 ships arm64-v8a only
 	[ "$ABI" = "arm64" ] || { echo "unsupported ABI '$ABI' — v1 ships arm64-v8a only"; exit 1; }
@@ -66,6 +68,37 @@ if [ "${1:-}" = "android" ]; then
 		-collection:vendor=vendor -collection:local=. \
 		-extra-linker-flags:"$ANDROID_LINK_FLAGS" "$@"
 	echo "android artifact: bin/android/libsnapped.so"
+
+	# ---- apk mode: bundle + sign with `odin bundle android` (01-06 Task 3) ----
+	if [ "$MODE" = "apk" ]; then
+		SDK="${ODIN_ANDROID_SDK:-$HOME/android/sdk}"
+		[ -d "$SDK/build-tools" ] || { echo "Android SDK not found: $SDK (set ODIN_ANDROID_SDK)"; exit 1; }
+		command -v java >/dev/null || [ -n "${JAVA_HOME:-}" ] || { echo "no java found — set JAVA_HOME or put it on PATH (needed by odin bundle android)"; exit 1; }
+
+		# Assemble the bundle dir the packager wants: manifest + res + every
+		# shared lib under lib/<abi>/ (the loader extracts them beside
+		# libsnapped.so and resolves DT_NEEDED from there).
+		BUNDLE="android-bundle"
+		rm -rf "$BUNDLE"
+		mkdir -p "$BUNDLE/lib/arm64-v8a" "$BUNDLE/res/values"
+		cp android/AndroidManifest.xml "$BUNDLE/"
+		cp android/res/values/strings.xml "$BUNDLE/res/values/"
+		cp bin/android/libsnapped.so "$BUNDLE/lib/arm64-v8a/"
+		cp vendor/raylib/android/libraylib.so "$BUNDLE/lib/arm64-v8a/"
+		cp vendor/ffmpeg-android/arm64-v8a/libavformat.so \
+		   vendor/ffmpeg-android/arm64-v8a/libavcodec.so \
+		   vendor/ffmpeg-android/arm64-v8a/libavutil.so \
+		   vendor/ffmpeg-android/arm64-v8a/libswscale.so \
+		   "$BUNDLE/lib/arm64-v8a/"
+
+		odin bundle android "$BUNDLE" \
+			-minimum-os-version:29 \
+			-android-keystore:keys/debug.keystore \
+			-android-keystore-alias:snappEdd \
+			-android-keystore-password:snappEdd \
+			-out:bin/snappEdd-debug.apk
+		echo "apk artifact: bin/snappEdd-debug.apk"
+	fi
 	exit 0
 fi
 

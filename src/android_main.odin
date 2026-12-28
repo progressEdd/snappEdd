@@ -18,6 +18,31 @@ import "core:os"
 import "core:sys/android"
 import glue "core:sys/android/native_app_glue"
 
+// Task 3's on-device FFI check: the app's external files dir (adb-pushable
+// without run-as on API 29+) and the private files dir (cwd) are probed for
+// a test clip; when present, decode_clip_preview runs against it and the
+// frame count lands in logcat (tag `snappEdd`).
+test_clip_paths :: []string{
+	"/storage/emulated/0/Android/data/org.snappEdd.snapped/files/test.MP4",
+	"test.MP4",
+}
+
+probe_decode :: proc() {
+	for p in test_clip_paths {
+		if _, err := os.stat(p, context.temp_allocator); err != nil { continue }
+		frames, derr := decode_clip_preview(p, 64)
+		if derr != "" {
+			log.errorf("decode probe %s: %v", p, derr)
+		} else {
+			log.infof("decode probe %s: %d frames", p, len(frames))
+			for i in 0..<len(frames) { delete(frames[i].rgb) }
+			delete(frames)
+		}
+		return
+	}
+	log.info("decode probe: no test.MP4 in the app files dirs (adb push one, then relaunch)")
+}
+
 android_main :: proc() {
 	context.logger = log.create_console_logger(ident="snappEdd")
 	log.infof("snappEdd android starting, args=%v", os.args)
@@ -29,6 +54,7 @@ android_main :: proc() {
 			log.infof("window created: %dx%d",
 				android.ANativeWindow_getWidth(app.window),
 				android.ANativeWindow_getHeight(app.window))
+			probe_decode()
 		case glue.APP_CMD_TERM_WINDOW:
 			log.info("window destroyed")
 		case glue.APP_CMD_DESTROY:

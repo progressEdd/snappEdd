@@ -46,21 +46,51 @@ the NDK clang (cached, rebuilt when a vendored header is newer):
 - `vendor/clay/android/clay.a` — from `vendor/clay/clay.h` (`-fPIC`)
 - `vendor/stb/android/libstb.a` — from the same two TUs as the Linux archive (`-fPIC`)
 
-Bundle into a signed APK (Task 3):
+Bundle into a signed APK (Task 3) — one command:
 
 ```sh
-./build.sh android
-mkdir -p android-bundle/lib/arm64-v8a android-bundle/res/values
-cp bin/android/libsnapped.so android-bundle/lib/arm64-v8a/
-cp vendor/raylib/android/libraylib.so vendor/ffmpeg-android/arm64-v8a/libav*.so android-bundle/lib/arm64-v8a/
-# android-bundle/AndroidManifest.xml names the activity + lib (see android-bundle/)
-odin bundle android android-bundle -minimum-os-version:29 \
-     -android-keystore:keys/debug.keystore -android-keystore-alias:snappEdd \
-     -android-keystore-password:snappEdd \
-     -out:bin/snappEdd-debug.apk
+ODIN_ANDROID_SDK=~/android/sdk JAVA_HOME=<jdk> ./build.sh apk
+#  = ./build.sh android  (cross-build the .so)
+#  + assemble android-bundle/ (manifest + res + lib/arm64-v8a/*.so)
+#  + odin bundle android android-bundle -minimum-os-version:29 \
+#        -android-keystore:keys/debug.keystore -android-keystore-alias:snappEdd \
+#        -android-keystore-password:snappEdd -out:bin/snappEdd-debug.apk
 ```
 
-(Verified arrangement recorded below once the on-device smoke ran.)
+`android/AndroidManifest.xml` (+ `android/res/values/strings.xml`) is the
+committed manifest source: package `org.snappEdd.snapped`, activity
+`org.odin_lang.OdinActivity`, `meta-data android.app.lib_name = snapped`
+(→ `lib/arm64-v8a/libsnapped.so`). The bundle dir assembles every shared
+lib — `libsnapped.so`, `libraylib.so`, the four `libav*.so`/`libswscale.so` —
+into `lib/arm64-v8a/`; the loader extracts them beside the app lib and
+resolves DT_NEEDED from there. `keys/debug.keystore` is a personal sideload
+key (gitignored, never committed).
+
+Verified: `apksigner verify` passes (CN=snappEdd debug), `aapt2 dump badging`
+reports `native-code: 'arm64-v8a'` + launchable `org.odin_lang.OdinActivity`,
+and the APK contains all six `.so` + `classes.dex`.
+
+## On-device smoke status (01-06 Task 3)
+
+Verified on an Android 15 (API 35) **x86_64 emulator with ARM64 translation**
+(`ro.dalvik.vm.native.bridge = ndk_translation_program_runner_binfmt_misc_arm64`):
+
+- `adb install -r bin/snappEdd-debug.apk` → **Success**.
+- Launch → logcat tag `snappEdd`: `snappEdd android starting` +
+  `window created: 1080x2400` — the library loads and `native_app_glue` runs.
+- **Not verified — emulator translator limit:** the decode probe
+  (`decode_clip_preview` against a pushed `test.MP4`) SIGILLs. Proven to be
+  the emulator's `ndk_translation`, not the app: a pure-C probe (no Odin)
+  calling the same ffmpeg API also SIGILLs after `avformat_open_input`
+  succeeds, even against a `--disable-asm` ffmpeg build, while a hello-world
+  arm64 binary runs fine. ffmpeg's arm64 decode path needs a **real arm64
+  device** to verify.
+- **Not implemented — Android UI render path:** `src/android_main.odin` is a
+  logging bootstrap. The folder-prompt/gallery UI (raylib + Clay) does not
+  render on Android: raylib's android backend owns its own activity
+  lifecycle, which conflicts with Odin's `native_app_glue` (single
+  `ANativeActivity_onCreate`). Carrying the UI onto Android is an
+  architectural decision for a follow-up plan, not a 01-06 deviation.
 
 ## Platform guards (01-06 Task 1)
 

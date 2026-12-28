@@ -17,3 +17,6 @@ vendor/stb/android/
 vendor/raylib/android/
 # Debug signing key (01-06 Task 3): personal sideload key, never committed.
 keys/
+
+# Bundle assembly dir for `odin bundle android` (rebuilt by ./build.sh apk)
+android-bundle/
