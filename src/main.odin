@@ -43,6 +43,11 @@ main :: proc() {
 	defer rl.CloseWindow()
 	rl.SetExitKey(rl.KeyboardKey.KEY_NULL) // Esc is Backspace-to-gallery / scrub-back, never "quit"
 
+	// 02-04: detect the display's content scale once, before Clay boots —
+	// every layout constant routes through ui() (Android keeps 1.0: it
+	// returns above; density scaling is banked, not this phase).
+	ui_scale = detect_ui_scale()
+
 	init_clay_app(1280, 800)
 	defer shutdown_clay_app()
 
