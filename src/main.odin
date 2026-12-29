@@ -29,6 +29,14 @@ main :: proc() {
 		return
 	}
 
+	// raylib forces GLFW_RESIZABLE=FALSE when this flag is unset — the window
+	// was non-resizable by omission (todo 04 root cause). Must precede
+	// InitWindow. SetConfigFlags accumulates. This Odin build rejects both the
+	// cast form `rl.ConfigFlags(rl.ConfigFlag.WINDOW_RESIZABLE)` and the member
+	// form `rl.ConfigFlags.WINDOW_RESIZABLE` — only the bit_set literal
+	// `{ .WINDOW_RESIZABLE }` compiles, so that is the spelling kept here.
+	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
+
 	rl.InitWindow(1280, 800, "snappEdd")
 	rl.SetWindowMinSize(640, 400)
 	rl.SetTargetFPS(60)
