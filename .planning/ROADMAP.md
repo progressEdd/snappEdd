@@ -11,7 +11,7 @@ snappEdd is a cross-platform app for browsing Panasonic Lumix live photos and ex
 ## Phases
 
 - [ ] **Phase 01: live-photo-v1** — v1 app: browse GF9 live photos, extract a frame with the source photo's EXIF and file name, on Linux + Android; master becomes app-only code.
-- [ ] **Phase 02: desktop-ux-fixes** — deliver the four banked desktop-feedback todos: mouse click opens the scrub view, gallery scroll stops stalling, UI text becomes readable, window resizes with reflow.
+- [x] **Phase 02: desktop-ux-fixes** — deliver the four banked desktop-feedback todos: mouse click opens the scrub view, gallery scroll stops stalling, UI text becomes readable, window resizes with reflow.
 
 ## Phase details
 
@@ -58,7 +58,7 @@ Plans:
 | Phase | Plans complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 01 `live-photo-v1` | 0/8 | Planned | — |
-| 02 `desktop-ux-fixes` | 0/4 | Planned | — |
+| 02 `desktop-ux-fixes` | 4/4 | Shipped | 2026-12-29 |
 
 <!--
 Conventions:

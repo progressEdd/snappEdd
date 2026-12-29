@@ -26,11 +26,11 @@
 
 | ID | Requirement | Phase | Status |
 |-------|-------------------------------------------|---------|---------|
-| DUX-01 | A mouse click on a gallery tile (including MP4 clips) opens the scrub view; drag-scroll and the <8 px drag-vs-click threshold keep working | 02-desktop-ux-fixes | Pending |
-| DUX-02 | Scrolling across the gallery shows no visible stall per scroll notch | 02-desktop-ux-fixes | Pending |
-| DUX-03 | Gallery, scrub, and prompt UI text is readable at desktop scale — caption and bar sizes raised off the ≤ 12 px spec | 02-desktop-ux-fixes | Pending |
-| DUX-04 | The UI is DPI-aware — fonts, tiles, and spacing scale together with the display's content scale (whole UI), so the interface is physically consistent across displays | 02-desktop-ux-fixes | Pending |
-| DUX-05 | Dragging the window edge resizes the window and the grid/bars reflow to fit the new size | 02-desktop-ux-fixes | Pending |
+| DUX-01 | A mouse click on a gallery tile (including MP4 clips) opens the scrub view; drag-scroll and the <8 px drag-vs-click threshold keep working | 02-desktop-ux-fixes | Complete |
+| DUX-02 | Scrolling across the gallery shows no visible stall per scroll notch | 02-desktop-ux-fixes | Complete |
+| DUX-03 | Gallery, scrub, and prompt UI text is readable at desktop scale — caption and bar sizes raised off the ≤ 12 px spec | 02-desktop-ux-fixes | Complete |
+| DUX-04 | The UI is DPI-aware — fonts, tiles, and spacing scale together with the display's content scale (whole UI), so the interface is physically consistent across displays | 02-desktop-ux-fixes | Complete |
+| DUX-05 | Dragging the window edge resizes the window and the grid/bars reflow to fit the new size | 02-desktop-ux-fixes | Complete |
 
 ## Deferred (v2+)
 
