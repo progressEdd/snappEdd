@@ -10,8 +10,10 @@ package app
 // used by the 01-03 pipeline — nothing in the gallery touches it).
 
 import "core:c"
+import libc "core:c/libc"
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 
 import rl "vendor:raylib"
@@ -24,6 +26,27 @@ import clay "local:vendor/clay"
 COLOR_BACKGROUND :: rl.Color{18, 18, 18, 255} // bg {18,18,18}
 COLOR_BAR        :: rl.Color{28, 28, 28, 255} // bars {28,28,28}
 COLOR_TEXT       :: rl.Color{220, 220, 220, 255}
+
+// --- DPI scaling (02-CONTEXT decisions 5/6: content-scale-aware, whole UI) ---
+ui_scale: f32 = 1.0
+
+// ui() scales any base-px layout constant by the display's content scale.
+ui :: proc(base: f32) -> f32 { return base*ui_scale }
+
+detect_ui_scale :: proc() -> f32 {
+	// Override for verifies: exercises scaling on the scale-1 test host.
+	if s := libc.getenv("SNAPPEDD_UI_SCALE"); s != nil {
+		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v >= 1.0 && v <= 3.0 { return v }
+	}
+	dpi := rl.GetWindowScaleDPI()
+	s := min(dpi.x, dpi.y)
+	// Probe (02-04 Task 1, scratch/scaleprobe.odin): GetWindowScaleDPI()
+	// reports (1.0, 1.0) on this host; the physical-size derivation
+	// (941 mm / 3840 px → ~1.08) is EDID noise on Wayland, not a real scale —
+	// GetWindowScaleDPI stays the single source.
+	if s <= 0 { s = 1.0 }
+	return min(max(s, 1.0), 3.0)
+}
 
 // App state is owned here; the gallery view (ui_gallery.odin) reads/mutates it.
 state: AppState

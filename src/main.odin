@@ -29,18 +29,36 @@ main :: proc() {
 		return
 	}
 
+	// raylib forces GLFW_RESIZABLE=FALSE when this flag is unset — the window
+	// was non-resizable by omission (todo 04 root cause). Must precede
+	// InitWindow. SetConfigFlags accumulates. This Odin build rejects both the
+	// cast form `rl.ConfigFlags(rl.ConfigFlag.WINDOW_RESIZABLE)` and the member
+	// form `rl.ConfigFlags.WINDOW_RESIZABLE` — only the bit_set literal
+	// `{ .WINDOW_RESIZABLE }` compiles, so that is the spelling kept here.
+	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
+
 	rl.InitWindow(1280, 800, "snappEdd")
 	rl.SetWindowMinSize(640, 400)
 	rl.SetTargetFPS(60)
 	defer rl.CloseWindow()
 	rl.SetExitKey(rl.KeyboardKey.KEY_NULL) // Esc is Backspace-to-gallery / scrub-back, never "quit"
 
+	// 02-04: detect the display's content scale once, before Clay boots —
+	// every layout constant routes through ui() (Android keeps 1.0: it
+	// returns above; density scaling is banked, not this phase).
+	ui_scale = detect_ui_scale()
+
 	init_clay_app(1280, 800)
 	defer shutdown_clay_app()
 
+	// Thumb decode worker (02-03): ffmpeg/stb decode + downscale off the
+	// render thread; per-frame collect below uploads finished textures.
+	thumb_worker_start()
+	defer thumb_worker_stop()
+
 	// Initial state: folder prompt, pre-filled with the last-used folder.
 	state.view = .FolderPrompt
-	state.tile_w = ZOOM_DEFAULT
+	state.tile_w = ui(f32(ZOOM_DEFAULT))
 	state.selected_index = -1
 	if last := load_prefs_last_folder(); last != "" {
 		state.prompt_path = last
@@ -75,6 +93,10 @@ main :: proc() {
 		//    consumes). Scroll is app-owned — no Clay_UpdateScrollContainers:
 		//    grid_scroll_y rides in through clip.childOffset instead.
 		gallery_pointer_pass(&state, commands)
+
+		// 4b. drain finished thumb decodings (02-03): upload on the main
+		//     thread (GL context lives here) into the LRU cache.
+		thumb_worker_collect(&state)
 
 		// 5. rl.BeginDrawing / clear dark background / draw clay commands
 		//    (custom payloads — thumbnails, filmstrip borders, selection,

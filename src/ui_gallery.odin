@@ -45,8 +45,8 @@ BOTTOM_BAR_H :: 34      // status + slider bar
 GRID_PAD     :: 10      // grid outer padding
 TILE_GAP     :: 8       // gap between tiles in a row
 TILE_ASPECT  :: 1.5     // 3:2 tiles — camera stills and GF9 clips both
-CAPTION_FONT :: 11      // ≤ 12 px (plan)
-CAPTION_H    :: 24      // caption block height (lineHeight 18 + gap 2 + pad 4)
+CAPTION_FONT :: 14      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px)
+CAPTION_H    :: 28      // caption block height (lineHeight 20 + gap 2 + pad 6)
 ZOOM_MIN     :: 96      // slider range (plan: 96–384 px tile width)
 ZOOM_MAX     :: 384
 ZOOM_DEFAULT :: 160
@@ -56,6 +56,10 @@ SLIDER_H     :: 18
 KNOB_W       :: 14
 FILM_BAND_H  :: 8       // ~8 px band (plan)
 SPROCKET_GAP :: 18      // perforation pitch along the band
+
+// scaled zoom range seam — every clamp/step/slider mapping reads these
+zoom_min :: proc() -> f32 { return ui(f32(ZOOM_MIN)) }
+zoom_max :: proc() -> f32 { return ui(f32(ZOOM_MAX)) }
 
 // ---------------------------------------------------------------------------
 // Render-command payloads (Clay custom elements → raylib overlay pass)
@@ -122,18 +126,18 @@ clay_color :: proc(col: rl.Color) -> clay.Color {
 // the scroll viewport's size.
 grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, tile_h: f32, content_h: f32, viewport_h: f32) {
 	tile_h = c.tile_w / TILE_ASPECT
-	row_h = tile_h + CAPTION_H
-	viewport_w := f32(rl.GetScreenWidth()) - 2 * GRID_PAD
-	viewport_h = f32(rl.GetScreenHeight()) - BREADCRUMB_H - BOTTOM_BAR_H
+	row_h = tile_h + ui(f32(CAPTION_H))
+	viewport_w := f32(rl.GetScreenWidth()) - 2 * ui(f32(GRID_PAD))
+	viewport_h = f32(rl.GetScreenHeight()) - ui(f32(BREADCRUMB_H)) - ui(f32(BOTTOM_BAR_H))
 	if viewport_h < 1 { viewport_h = 1 }
-	cols = max(1, int((viewport_w + TILE_GAP) / (c.tile_w + TILE_GAP)))
+	cols = max(1, int((viewport_w + ui(f32(TILE_GAP))) / (c.tile_w + ui(f32(TILE_GAP)))))
 	n := len(c.entries)
 	if n > 0 {
 		total_rows = (n + cols - 1) / cols
 	} else {
 		total_rows = 0
 	}
-	content_h = GRID_PAD + f32(total_rows) * row_h
+	content_h = ui(f32(GRID_PAD)) + f32(total_rows) * row_h
 	return
 }
 
@@ -163,7 +167,7 @@ scroll_selection_into_view :: proc(c: ^AppState) {
 	if cols_n <= 0 { return }
 	_, _, row_h, _, _, viewport_h := grid_metrics(c)
 	row := c.selected_index / cols_n
-	tile_top := GRID_PAD + f32(row)*row_h
+	tile_top := ui(f32(GRID_PAD)) + f32(row)*row_h
 	tile_bot := tile_top + row_h
 	scroll_y := c.grid_scroll_y
 	if tile_top < scroll_y { scroll_y = tile_top }
@@ -197,8 +201,8 @@ build_gallery :: proc(c: ^AppState) {
 	if total_rows > 0 && row_h > 0 {
 		scroll_y := c.grid_scroll_y
 		margin_rows := max(1, int(viewport_h/row_h))
-		first_vis := max(0, int((scroll_y - GRID_PAD)/row_h))
-		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - GRID_PAD)/row_h) + 1)
+		first_vis := max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
+		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
 		first_row = max(0, first_vis - margin_rows)
 		last_row = min(total_rows - 1, last_vis + margin_rows)
 	}
@@ -217,6 +221,9 @@ build_gallery :: proc(c: ^AppState) {
 					kind = .Tile, index = idx,
 					entry_kind = c.entries[idx].kind, path = c.entries[idx].path,
 				})
+				// 02-03: enqueue the miss for the decode worker (cache-only
+				// draw_tile shows a placeholder until thumb_worker_collect lands).
+				thumb_worker_request(c, c.entries[idx])
 			} else {
 				append(&tile_payloads, TileInfo{kind = .None, index = -1})
 			}
@@ -232,14 +239,14 @@ build_gallery :: proc(c: ^AppState) {
 		// "Pick folder…" button at its right edge).
 		if clay.UI(clay.ID("breadcrumb_bar"))({
 			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(BREADCRUMB_H)},
-				padding = {left = 10, right = 10},
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BREADCRUMB_H)))},
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
 				childAlignment = {x = .Left, y = .Center},
-				childGap = 8,
+				childGap = u16(ui(8)),
 			},
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
-			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = 12, wrapMode = .None})
+			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15)), wrapMode = .None})
 			// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
 			// `if clay.UI(...)` form closes an element (the binding's deferred_none);
 			// a bare statement leaves it open and the next element nests inside it —
@@ -251,11 +258,11 @@ build_gallery :: proc(c: ^AppState) {
 			if clay.UI(clay.ID("pick_folder_btn"))({
 				layout = {
 					sizing = {clay.SizingFit(), clay.SizingFit()},
-					padding = {left = 8, right = 8, top = 3, bottom = 3},
+					padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
 				},
 				backgroundColor = clay_color(COLOR_TILE_BG),
 			}) {
-				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = 11})
+				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(14))})
 			}
 		}
 
@@ -270,7 +277,7 @@ build_gallery :: proc(c: ^AppState) {
 				layout = {
 					sizing = {clay.SizingFit(), clay.SizingFit()},
 					layoutDirection = .TopToBottom,
-					padding = {left = GRID_PAD, right = GRID_PAD, top = GRID_PAD},
+					padding = {left = u16(ui(f32(GRID_PAD))), right = u16(ui(f32(GRID_PAD))), top = u16(ui(f32(GRID_PAD)))},
 				},
 			}) {
 				// Hidden rows above the window — fixed-height spacer keeps
@@ -286,7 +293,7 @@ build_gallery :: proc(c: ^AppState) {
 						layout = {
 							sizing = {clay.SizingFit(), clay.SizingFit()},
 							layoutDirection = .LeftToRight,
-							childGap = TILE_GAP,
+							childGap = u16(ui(f32(TILE_GAP))),
 						},
 					}) {
 						for k := 0; k < in_row; k += 1 {
@@ -296,8 +303,8 @@ build_gallery :: proc(c: ^AppState) {
 								layout = {
 									sizing = {clay.SizingFixed(c.tile_w), clay.SizingFit()},
 									layoutDirection = .TopToBottom,
-									childGap = 2,
-									padding = {bottom = 4},
+									childGap = u16(ui(2)),
+									padding = {bottom = u16(ui(4))},
 								},
 								backgroundColor = clay_color(COLOR_TILE_BG),
 							}) {
@@ -314,8 +321,8 @@ build_gallery :: proc(c: ^AppState) {
 								}) {
 									clay.TextDynamic(c.entries[idx].name, {
 										textColor = clay_color(COLOR_TEXT_DIM),
-										fontSize = CAPTION_FONT,
-										lineHeight = 18,
+										fontSize = u16(ui(f32(CAPTION_FONT))),
+										lineHeight = u16(ui(20)),
 										wrapMode = .None,
 										textAlignment = .Center,
 									})
@@ -337,19 +344,19 @@ build_gallery :: proc(c: ^AppState) {
 		// bottom_bar — status left, zoom slider right.
 		if clay.UI(clay.ID("bottom_bar"))({
 			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(BOTTOM_BAR_H)},
-				padding = {left = 10, right = 10},
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BOTTOM_BAR_H)))},
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
 				childAlignment = {x = .Left, y = .Center},
-				childGap = 10,
+				childGap = u16(ui(10)),
 			},
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
 			if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
-				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = 12})
+				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15))})
 			}
 			if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
 			if clay.UI(clay.ID("zoom_slider"))({
-				layout = {sizing = {clay.SizingFixed(SLIDER_W), clay.SizingFixed(SLIDER_H)}},
+				layout = {sizing = {clay.SizingFixed(ui(f32(SLIDER_W))), clay.SizingFixed(ui(f32(SLIDER_H)))}},
 				custom = {customData = rawptr(&slider_payload)},
 			}) {}
 		}
@@ -393,7 +400,7 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 	// drag arrives as a mouse drag through raylib/GLFW: one code path for both
 	// input types. A drag past the 8 px click threshold below suppresses the
 	// tile click, so dragging and clicking coexist.
-	in_grid := mouse.y >= BREADCRUMB_H && mouse.y < f32(rl.GetScreenHeight()) - BOTTOM_BAR_H
+	in_grid := mouse.y >= ui(f32(BREADCRUMB_H)) && mouse.y < f32(rl.GetScreenHeight()) - ui(f32(BOTTOM_BAR_H))
 	if in_grid {
 		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
 			_, _, row_h, _, _, _ := grid_metrics(c)
@@ -420,24 +427,31 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 		box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
 		switch kind {
 		case .Tile:
-			if !button_down && point_in_box(mouse, box) {
+			// Hit-test runs even on the press frame: raylib reports
+			// IsMouseButtonDown(.LEFT) true the instant the button goes
+			// down, so the old `!button_down` guard here left `hovered` at
+			// -1 on the press frame and killed every mouse click (todo 01).
+			if point_in_box(mouse, box) {
 				ti := (^TileInfo)(payload_ptr)
-				if ti.index >= 0 {
-					hovered = ti.index
-					c.selected_index = ti.index // hover shares selection
-				}
+				if ti.index >= 0 { hovered = ti.index }
 			}
 		case .Slider:
 			if rl.IsMouseButtonPressed(.LEFT) && point_in_box(mouse, box) { slider_dragging = true }
 			if slider_dragging {
 				// Drag continues even when the pointer leaves the track
 				// (Gwenview-style); the box is this frame's slider geometry.
-				t := (mouse.x - box.x - f32(KNOB_W)/2) / (box.width - f32(KNOB_W))
+				t := (mouse.x - box.x - ui(f32(KNOB_W))/2) / (box.width - ui(f32(KNOB_W)))
 				t = min(max(t, 0), 1)
 				c.tile_w = slider_width(t) // grid re-wraps live
 			}
 		case .None, .PromptBox, .OpenButton:
 		}
+	}
+
+	// Selection follows hover only while no button is held, so drag-scroll
+	// never repaints selection under the cursor (pre-fix behavior kept).
+	if !button_down && hovered >= 0 {
+		c.selected_index = hovered
 	}
 
 	if rl.IsMouseButtonPressed(.LEFT) {
@@ -461,10 +475,10 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 }
 
 // slider_width — pure seam: maps slider position t ∈ [0,1] to tile width in
-// pixels (ZOOM_MIN..ZOOM_MAX). The scratch harness drives this to verify the
+// pixels (scaled ZOOM_MIN..ZOOM_MAX via zoom_min()/zoom_max()). The scratch harness drives this to verify the
 // zoom range without a GUI.
 slider_width :: proc(t: f32) -> f32 {
-	return ZOOM_MIN + t*(ZOOM_MAX - ZOOM_MIN)
+	return zoom_min() + t*(zoom_max() - zoom_min())
 }
 
 // gallery_click selects entry `index`; MP4 entries raise an open request (the
@@ -526,8 +540,9 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 		ext_c, cerr := strings.clone_to_cstring(ext)
 		if cerr == nil {
 			defer mem.free(rawptr(ext_c))
-			tw := rl.MeasureTextEx(font, ext_c, 14, 1).x
-			rl.DrawTextEx(font, ext_c, rl.Vector2{box.x + (box.width - tw)/2, box.y + (box.height - 14)/2}, 14, 1, COLOR_TEXT_DIM)
+			sz := ui(15)
+			tw := rl.MeasureTextEx(font, ext_c, sz, 1).x
+			rl.DrawTextEx(font, ext_c, rl.Vector2{box.x + (box.width - tw)/2, box.y + (box.height - sz)/2}, sz, 1, COLOR_TEXT_DIM)
 		}
 	} else {
 		t := tex.?
@@ -558,15 +573,17 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 // along the top/bottom edges with light sprocket perforations, closed by a
 // thin dark outline.
 draw_filmstrip_border :: proc(box: rl.Rectangle) {
-	rl.DrawRectangleRec(rl.Rectangle{box.x, box.y, box.width, FILM_BAND_H}, COLOR_FILM_BAND)
-	rl.DrawRectangleRec(rl.Rectangle{box.x, box.y + box.height - FILM_BAND_H, box.width, FILM_BAND_H}, COLOR_FILM_BAND)
-	y_top := box.y + FILM_BAND_H/2 - 2
-	y_bot := box.y + box.height - FILM_BAND_H/2 - 2
-	n_holes := int((box.width - 10) / SPROCKET_GAP)
+	band_h := ui(f32(FILM_BAND_H))
+	rl.DrawRectangleRec(rl.Rectangle{box.x, box.y, box.width, band_h}, COLOR_FILM_BAND)
+	rl.DrawRectangleRec(rl.Rectangle{box.x, box.y + box.height - band_h, box.width, band_h}, COLOR_FILM_BAND)
+	y_top := box.y + band_h/2 - 2
+	y_bot := box.y + box.height - band_h/2 - 2
+	gap := ui(f32(SPROCKET_GAP))
+	n_holes := int((box.width - ui(10)) / gap)
 	for i := 0; i <= n_holes; i += 1 {
-		x := box.x + 5 + f32(i)*SPROCKET_GAP
-		rl.DrawRectangle(c.int(x), c.int(y_top), 8, 4, COLOR_SPROCKET)
-		rl.DrawRectangle(c.int(x), c.int(y_bot), 8, 4, COLOR_SPROCKET)
+		x := box.x + ui(5) + f32(i)*gap
+		rl.DrawRectangle(c.int(x), c.int(y_top), c.int(ui(8)), c.int(ui(4)), COLOR_SPROCKET)
+		rl.DrawRectangle(c.int(x), c.int(y_bot), c.int(ui(8)), c.int(ui(4)), COLOR_SPROCKET)
 	}
 	rl.DrawRectangleLinesEx(box, 1, COLOR_FILM_BAND)
 }
@@ -574,15 +591,16 @@ draw_filmstrip_border :: proc(box: rl.Rectangle) {
 // draw_slider renders the zoom slider: a thin track + a knob positioned by
 // the current tile width (accent while dragging).
 draw_slider :: proc(c: ^AppState, box: rl.Rectangle) {
-	track_h := f32(4)
+	track_h := ui(4)
 	ty := box.y + (box.height - track_h)/2
 	rl.DrawRectangleRec(rl.Rectangle{box.x, ty, box.width, track_h}, COLOR_TRACK)
-	t := (c.tile_w - ZOOM_MIN)/(ZOOM_MAX - ZOOM_MIN)
+	t := (c.tile_w - zoom_min())/(zoom_max() - zoom_min())
 	t = min(max(t, 0), 1)
-	kx := box.x + t*(box.width - f32(KNOB_W))
+	knob_w := ui(f32(KNOB_W))
+	kx := box.x + t*(box.width - knob_w)
 	knob_col := COLOR_KNOB
 	if slider_dragging { knob_col = COLOR_ACCENT }
-	rl.DrawRectangleRec(rl.Rectangle{kx, box.y, f32(KNOB_W), box.height}, knob_col)
+	rl.DrawRectangleRec(rl.Rectangle{kx, box.y, knob_w, box.height}, knob_col)
 }
 
 // ---------------------------------------------------------------------------
@@ -602,9 +620,9 @@ select_index :: proc(c: ^AppState, i: int) {
 	scroll_selection_into_view(c)
 }
 
-// zoom_step — +/- key zoom: one ZOOM_STEP px toward ZOOM_MIN/ZOOM_MAX.
+// zoom_step — +/- key zoom: one scaled ZOOM_STEP px toward zoom_min()/zoom_max().
 zoom_step :: proc(c: ^AppState, dir: int) {
-	c.tile_w = min(max(c.tile_w + f32(dir)*f32(ZOOM_STEP), f32(ZOOM_MIN)), f32(ZOOM_MAX))
+	c.tile_w = min(max(c.tile_w + f32(dir)*ui(f32(ZOOM_STEP)), zoom_min()), zoom_max())
 }
 
 // enter_open_selected — Enter on the selection: MP4 raises the open request,
@@ -732,13 +750,14 @@ draw_prompt_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	if len(path) > 4000 { path = path[:4000] }
 	path_c, _ := strings.clone_to_cstring(path)
 	defer mem.free(rawptr(path_c))
-	tx := box.x + 8
-	ty := box.y + (box.height - 14) / 2
-	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, 14, 1, COLOR_TEXT)
+	tx := box.x + ui(8)
+	sz := ui(15) // prompt text size — caret ty math reads the same var
+	ty := box.y + (box.height - sz) / 2
+	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, sz, 1, COLOR_TEXT)
 	// caret — 2 Hz blink, one line-height tall inside the box
 	if int(rl.GetTime()*2)%2 == 0 {
-		tw := rl.MeasureTextEx(font, path_c, 14, 1).x
-		rl.DrawRectangleRec(rl.Rectangle{tx + tw + 2, box.y + 8, 2, box.height - 16}, COLOR_TEXT_DIM)
+		tw := rl.MeasureTextEx(font, path_c, sz, 1).x
+		rl.DrawRectangleRec(rl.Rectangle{tx + tw + 2, box.y + ui(8), 2, box.height - ui(16)}, COLOR_TEXT_DIM)
 	}
 }
 
@@ -753,12 +772,12 @@ build_folder_prompt :: proc(c: ^AppState) {
 			sizing = {clay.SizingGrow(), clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
 			childAlignment = {x = .Center, y = .Center},
-			childGap = 12,
+			childGap = u16(ui(12)),
 		},
 		backgroundColor = clay_color(COLOR_BACKGROUND),
 	}) {
-		clay.TextStatic("snappEdd", {textColor = clay_color(COLOR_TEXT), fontSize = 40})
-		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = 14})
+		clay.TextStatic("snappEdd", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(40))})
+		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(16))})
 		// prompt_box — typed path; the overlay pass draws the whole box
 		// (background + text + caret). No Clay backgroundColor: Clay emits the
 		// custom command BEFORE the element's background rect, so a Clay-drawn
@@ -767,8 +786,8 @@ build_folder_prompt :: proc(c: ^AppState) {
 		// siblings below (a bare statement would nest them inside the box).
 		if clay.UI(clay.ID("prompt_box"))({
 			layout = {
-				sizing = {clay.SizingFixed(520), clay.SizingFixed(34)},
-				padding = {left = 8, right = 8},
+				sizing = {clay.SizingFixed(ui(520)), clay.SizingFixed(ui(34))},
+				padding = {left = u16(ui(8)), right = u16(ui(8))},
 			},
 			custom = {customData = rawptr(&promptbox_payload)},
 		}) {}
@@ -776,11 +795,11 @@ build_folder_prompt :: proc(c: ^AppState) {
 		if clay.UI(clay.ID("open_button"))({
 			layout = {
 				sizing = {clay.SizingFit(), clay.SizingFit()},
-				padding = {left = 18, right = 18, top = 6, bottom = 6},
+				padding = {left = u16(ui(18)), right = u16(ui(18)), top = u16(ui(6)), bottom = u16(ui(6))},
 			},
 			backgroundColor = clay_color(COLOR_ACCENT),
 		}) {
-			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = 13})
+			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(15))})
 		}
 		if clay.UI(clay.ID("prompt_status"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 			status := c.prompt_error
@@ -789,7 +808,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 				status = "type a folder path, then press Open or Enter"
 				col = COLOR_TEXT_DIM
 			}
-			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = 12})
+			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = u16(ui(14))})
 		}
 	}
 }
@@ -805,12 +824,12 @@ build_scrub_stub :: proc(c: ^AppState) {
 			sizing = {clay.SizingGrow(), clay.SizingGrow()},
 			layoutDirection = .TopToBottom,
 			childAlignment = {x = .Center, y = .Center},
-			childGap = 10,
+			childGap = u16(ui(10)),
 		},
 		backgroundColor = clay_color(COLOR_BACKGROUND),
 	}) {
-		clay.TextDynamic(scrub_basename(c.scrub_path), {textColor = clay_color(COLOR_TEXT), fontSize = 20})
-		clay.TextStatic("Scrub view — frame strip lands here in 01-05", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = 13})
-		clay.TextStatic("Esc / Backspace — back to gallery", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = 12})
+		clay.TextDynamic(scrub_basename(c.scrub_path), {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(20))})
+		clay.TextStatic("Scrub view — frame strip lands here in 01-05", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(13))})
+		clay.TextStatic("Esc / Backspace — back to gallery", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(12))})
 	}
 }
