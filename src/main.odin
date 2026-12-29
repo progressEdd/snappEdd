@@ -58,7 +58,7 @@ main :: proc() {
 
 	// Initial state: folder prompt, pre-filled with the last-used folder.
 	state.view = .FolderPrompt
-	state.tile_w = ZOOM_DEFAULT
+	state.tile_w = ui(f32(ZOOM_DEFAULT))
 	state.selected_index = -1
 	if last := load_prefs_last_folder(); last != "" {
 		state.prompt_path = last
