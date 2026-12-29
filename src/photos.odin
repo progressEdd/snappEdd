@@ -167,13 +167,12 @@ AppState :: struct {
 	thumb_bad:   map[string]bool,          // negative cache: decode already failed (placeholder tiles)
 }
 
-// thumb_for returns the cached thumbnail texture for entry e, decoding on
-// the first request (decode-on-miss, lazy — the grid only asks for tiles in
-// or near view). JPG entries decode via stb (req=4 → RGBA) and MP4 entries
-// via the 01-02 decode module's first full-res frame; both are box-downscaled
-// to THUMB_W and uploaded as raylib textures. Failures return nil (the grid
-// draws a neutral placeholder — the grid never crashes on a bad file) and are
-// negatively cached so a broken file is not re-decoded every frame.
+// thumb_for returns the cached thumbnail texture for entry e — CACHE-ONLY
+// (02-03): decode now happens exclusively in the thumb worker
+// (thumb_worker_request → decode_thumb_rgba off-thread → thumb_worker_collect
+// uploads on the main thread). The grid draws placeholders until a collect
+// lands a texture; a miss here is simply "not cached yet, bad, or decode in
+// flight" — no decode, no negative-cache write on this path.
 //
 // (Plan signature reads `-> ?Texture2D`; Odin dev-2026-12 spells optionals
 // `Maybe(T)` — same semantics.)
@@ -182,24 +181,7 @@ thumb_for :: proc(c: ^AppState, e: Entry) -> Maybe(rl.Texture2D) {
 		touch_thumb_order(c, e.path) // LRU: hit = most-recently-used
 		return t
 	}
-	if c.thumb_bad != nil && e.path in c.thumb_bad {
-		return nil
-	}
-	tex, ok := decode_thumb(e)
-	if !ok {
-		if c.thumb_bad == nil {
-			c.thumb_bad = make(map[string]bool)
-		}
-		c.thumb_bad[e.path] = true
-		return nil
-	}
-	if c.thumbs == nil {
-		c.thumbs = make(map[string]rl.Texture2D)
-	}
-	c.thumbs[e.path] = tex
-	append(&c.thumb_order, e.path)
-	evict_thumbs_beyond_cap(c)
-	return tex
+	return nil
 }
 
 // decode_thumb decodes + downscales + uploads one entry's thumbnail — the

@@ -46,6 +46,11 @@ main :: proc() {
 	init_clay_app(1280, 800)
 	defer shutdown_clay_app()
 
+	// Thumb decode worker (02-03): ffmpeg/stb decode + downscale off the
+	// render thread; per-frame collect below uploads finished textures.
+	thumb_worker_start()
+	defer thumb_worker_stop()
+
 	// Initial state: folder prompt, pre-filled with the last-used folder.
 	state.view = .FolderPrompt
 	state.tile_w = ZOOM_DEFAULT
@@ -83,6 +88,10 @@ main :: proc() {
 		//    consumes). Scroll is app-owned — no Clay_UpdateScrollContainers:
 		//    grid_scroll_y rides in through clip.childOffset instead.
 		gallery_pointer_pass(&state, commands)
+
+		// 4b. drain finished thumb decodings (02-03): upload on the main
+		//     thread (GL context lives here) into the LRU cache.
+		thumb_worker_collect(&state)
 
 		// 5. rl.BeginDrawing / clear dark background / draw clay commands
 		//    (custom payloads — thumbnails, filmstrip borders, selection,

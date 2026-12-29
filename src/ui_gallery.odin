@@ -217,6 +217,9 @@ build_gallery :: proc(c: ^AppState) {
 					kind = .Tile, index = idx,
 					entry_kind = c.entries[idx].kind, path = c.entries[idx].path,
 				})
+				// 02-03: enqueue the miss for the decode worker (cache-only
+				// draw_tile shows a placeholder until thumb_worker_collect lands).
+				thumb_worker_request(c, c.entries[idx])
 			} else {
 				append(&tile_payloads, TileInfo{kind = .None, index = -1})
 			}
