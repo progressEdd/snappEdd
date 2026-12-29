@@ -416,7 +416,10 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		sp := (^ScrubPayload)(payload_ptr)
 		if sp.slot < 0 { continue }
 		box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
-		if !button_down && point_in_box(mouse, box) { hovered_slot = sp.slot }
+		// Hit-test on every frame, press included (same press-frame fix as
+		// the gallery — todo 01): the old `!button_down` guard meant the
+		// press frame never recorded a slot, killing every strip tap.
+		if point_in_box(mouse, box) { hovered_slot = sp.slot }
 	}
 
 	if rl.IsMouseButtonPressed(.LEFT) {
