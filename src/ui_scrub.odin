@@ -205,32 +205,32 @@ build_scrub :: proc(c: ^AppState) {
 		// --- scrub_top_bar: clip filename | output-folder field | Save ---
 		if clay.UI(clay.ID("scrub_top_bar"))({
 			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(TOP_BAR_H)},
-				padding = {left = 10, right = 10},
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(TOP_BAR_H)))},
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
 				childAlignment = {x = .Left, y = .Center},
-				childGap = 10,
+				childGap = u16(ui(10)),
 			},
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
 			if clay.UI(clay.ID("scrub_clip_name"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 				clay.TextDynamic(scrub_basename(scrub.clip_path), {
-					textColor = clay_color(COLOR_TEXT), fontSize = 13, wrapMode = .None,
+					textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15)), wrapMode = .None,
 				})
 			}
 			if clay.UI(clay.ID("top_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
 			// output_box — typed path; the overlay pass draws box + text +
 			// caret (accent border while focused). Click toggles focus.
 			if clay.UI(clay.ID("output_box"))({
-				layout = {sizing = {clay.SizingFixed(OUT_FIELD_W), clay.SizingFixed(OUT_FIELD_H)}},
+				layout = {sizing = {clay.SizingFixed(ui(f32(OUT_FIELD_W))), clay.SizingFixed(ui(f32(OUT_FIELD_H)))}},
 				custom = {customData = rawptr(&scrub_outbox_payload)},
 			}) {}
 			// save_button — plain Clay rect, hit-tested by id in the pointer
 			// pass (same pattern as the gallery's open_button).
 			if clay.UI(clay.ID("save_button"))({
-				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = 14, right = 14, top = 4, bottom = 4}},
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(14)), right = u16(ui(14)), top = u16(ui(4)), bottom = u16(ui(4))}},
 				backgroundColor = clay_color(COLOR_ACCENT),
 			}) {
-				clay.TextStatic("Save", {textColor = clay_color(COLOR_BACKGROUND), fontSize = 13})
+				clay.TextStatic("Save", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(15))})
 			}
 		}
 
@@ -243,7 +243,7 @@ build_scrub :: proc(c: ^AppState) {
 		// --- filmstrip_scroll: horizontal, app-owned scroll offset ---
 		if clay.UI(clay.ID("filmstrip_scroll"))({
 			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(STRIP_H)},
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(STRIP_H)))},
 				childAlignment = {x = .Left, y = .Center}, // Clay defaults to center — pin the row left
 			},
 			clip = {horizontal = true, vertical = false, childOffset = {-scrub.strip_scroll_x, 0}},
@@ -253,8 +253,8 @@ build_scrub :: proc(c: ^AppState) {
 				layout = {
 					sizing = {clay.SizingFit(), clay.SizingFit()},
 					layoutDirection = .LeftToRight,
-					childGap = STRIP_GAP,
-					padding = {left = 10, right = 10, top = (STRIP_H - DOT_ROW_H - 2 - STRIP_TILE_H) / 2, bottom = 0},
+					childGap = u16(ui(f32(STRIP_GAP))),
+					padding = {left = u16(ui(10)), right = u16(ui(10)), top = u16(ui((f32(STRIP_H) - f32(DOT_ROW_H) - 2) / 2 - f32(STRIP_TILE_H) / 2)), bottom = 0},
 				},
 			}) {
 				for slot := 0; slot < n_uniq; slot += 1 {
@@ -262,9 +262,9 @@ build_scrub :: proc(c: ^AppState) {
 					badged := strip_payloads[slot].badged
 					if clay.UI(clay.ID_LOCAL("strip_frame", u32(slot)))({
 						layout = {
-							sizing = {clay.SizingFixed(STRIP_TILE_W), clay.SizingFixed(DOT_ROW_H + 2 + STRIP_TILE_H)},
+							sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W))), clay.SizingFixed(ui(f32(DOT_ROW_H + 2 + STRIP_TILE_H)))},
 							layoutDirection = .TopToBottom,
-							childGap = 2,
+							childGap = u16(ui(2)),
 							childAlignment = {x = .Center, y = .Center},
 						},
 						backgroundColor = clay_color(COLOR_TILE_BG),
@@ -273,20 +273,20 @@ build_scrub :: proc(c: ^AppState) {
 						// tiles (SNAP-15); an empty row keeps tiles aligned.
 						if clay.UI(clay.ID_LOCAL("badge_row"))({
 							layout = {
-								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(DOT_ROW_H)},
+								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(ui(f32(DOT_ROW_H)))},
 								childAlignment = {x = .Right, y = .Center},
-								padding = {right = 4},
+								padding = {right = u16(ui(4))},
 							},
 						}) {
 							if badged {
 								if clay.UI(clay.ID_LOCAL("badge_dot"))({
-									layout = {sizing = {clay.SizingFixed(8), clay.SizingFixed(8)}},
+									layout = {sizing = {clay.SizingFixed(ui(8)), clay.SizingFixed(ui(8))}},
 									backgroundColor = clay_color(COLOR_ACCENT),
 								}) {}
 							}
 						}
 						if clay.UI(clay.ID_LOCAL("strip_thumb"))({
-							layout = {sizing = {clay.SizingFixed(STRIP_TILE_W - 4), clay.SizingFixed(STRIP_TILE_H)}},
+							layout = {sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W - 4))), clay.SizingFixed(ui(f32(STRIP_TILE_H)))}},
 							custom = {customData = payload_ptr},
 						}) {}
 					}
@@ -297,15 +297,15 @@ build_scrub :: proc(c: ^AppState) {
 		// --- scrub_status: status line, left ---
 		if clay.UI(clay.ID("scrub_status"))({
 			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(STATUS_H)},
-				padding = {left = 10, right = 10},
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(STATUS_H)))},
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
 				childAlignment = {x = .Left, y = .Center},
 			},
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
 			col := COLOR_TEXT
 			if scrub.status_error != "" { col = COLOR_ERROR }
-			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = 12, wrapMode = .None})
+			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = u16(ui(14)), wrapMode = .None})
 		}
 	}
 }
@@ -319,7 +319,7 @@ build_scrub :: proc(c: ^AppState) {
 
 // strip metrics: content width and the scroll viewport width.
 strip_metrics :: proc() -> (content_w: f32, viewport_w: f32) {
-	content_w = f32(len(scrub.uniques)) * (f32(STRIP_TILE_W) + f32(STRIP_GAP)) + 20
+	content_w = f32(len(scrub.uniques)) * (ui(f32(STRIP_TILE_W)) + ui(f32(STRIP_GAP))) + ui(20)
 	viewport_w = f32(rl.GetScreenWidth())
 	return
 }
@@ -336,11 +336,11 @@ clamp_strip_scroll :: proc(x: f32) -> f32 {
 scroll_current_into_view :: proc() {
 	if len(scrub.uniques) == 0 { return }
 	_, viewport_w := strip_metrics()
-	tile_x := f32(scrub.current_unique) * (f32(STRIP_TILE_W) + f32(STRIP_GAP)) + 10
+	tile_x := f32(scrub.current_unique) * (ui(f32(STRIP_TILE_W)) + ui(f32(STRIP_GAP))) + ui(10)
 	if tile_x < scrub.strip_scroll_x {
 		scrub.strip_scroll_x = tile_x
-	} else if tile_x + f32(STRIP_TILE_W) > scrub.strip_scroll_x + viewport_w {
-		scrub.strip_scroll_x = tile_x + f32(STRIP_TILE_W) - viewport_w
+	} else if tile_x + ui(f32(STRIP_TILE_W)) > scrub.strip_scroll_x + viewport_w {
+		scrub.strip_scroll_x = tile_x + ui(f32(STRIP_TILE_W)) - viewport_w
 	}
 	scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x)
 }
@@ -394,7 +394,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	}
 	if in_strip {
 		if wheel := rl.GetMouseWheelMoveV(); wheel.x != 0 {
-			scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - wheel.x * 60)
+			scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - wheel.x * ui(60))
 		}
 		if button_down {
 			if d := rl.GetMouseDelta(); d.x != 0 {
@@ -517,12 +517,13 @@ draw_scrub_output_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	if len(path) > 2000 { path = path[:2000] }
 	path_c, _ := strings.clone_to_cstring(path)
 	defer mem.free(rawptr(path_c))
-	tx := box.x + 8
-	ty := box.y + (box.height - 13) / 2
-	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, 13, 1, COLOR_TEXT)
+	tx := box.x + ui(8)
+	sz := ui(14) // output-field text size — caret ty math reads the same var
+	ty := box.y + (box.height - sz) / 2
+	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, sz, 1, COLOR_TEXT)
 	if scrub.output_focus && int(rl.GetTime()*2)%2 == 0 {
-		tw := rl.MeasureTextEx(font, path_c, 13, 1).x
-		rl.DrawRectangleRec(rl.Rectangle{tx + tw + 2, box.y + 5, 2, box.height - 10}, COLOR_TEXT_DIM)
+		tw := rl.MeasureTextEx(font, path_c, sz, 1).x
+		rl.DrawRectangleRec(rl.Rectangle{tx + tw + 2, box.y + ui(5), 2, box.height - ui(10)}, COLOR_TEXT_DIM)
 	}
 }
 
