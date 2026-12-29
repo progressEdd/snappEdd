@@ -420,12 +420,13 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 		box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
 		switch kind {
 		case .Tile:
-			if !button_down && point_in_box(mouse, box) {
+			// Hit-test runs even on the press frame: raylib reports
+			// IsMouseButtonDown(.LEFT) true the instant the button goes
+			// down, so the old `!button_down` guard here left `hovered` at
+			// -1 on the press frame and killed every mouse click (todo 01).
+			if point_in_box(mouse, box) {
 				ti := (^TileInfo)(payload_ptr)
-				if ti.index >= 0 {
-					hovered = ti.index
-					c.selected_index = ti.index // hover shares selection
-				}
+				if ti.index >= 0 { hovered = ti.index }
 			}
 		case .Slider:
 			if rl.IsMouseButtonPressed(.LEFT) && point_in_box(mouse, box) { slider_dragging = true }
@@ -438,6 +439,12 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 			}
 		case .None, .PromptBox, .OpenButton:
 		}
+	}
+
+	// Selection follows hover only while no button is held, so drag-scroll
+	// never repaints selection under the cursor (pre-fix behavior kept).
+	if !button_down && hovered >= 0 {
+		c.selected_index = hovered
 	}
 
 	if rl.IsMouseButtonPressed(.LEFT) {
