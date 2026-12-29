@@ -11,6 +11,7 @@ snappEdd is a cross-platform app for browsing Panasonic Lumix live photos and ex
 ## Phases
 
 - [ ] **Phase 01: live-photo-v1** — v1 app: browse GF9 live photos, extract a frame with the source photo's EXIF and file name, on Linux + Android; master becomes app-only code.
+- [ ] **Phase 02: desktop-ux-fixes** — deliver the four banked desktop-feedback todos: mouse click opens the scrub view, gallery scroll stops stalling, UI text becomes readable, window resizes with reflow.
 
 ## Phase details
 
@@ -35,11 +36,29 @@ Plans:
 - [ ] 01-07: Android storage + full loop — FolderProvider, SAF tree pick/write, touch-only E2E on device
 - [ ] 01-08: Ship prep — nix flake, README with the GF9 story, license/provenance, master app-only audit
 
+### Phase 02: desktop-ux-fixes
+
+- **Goal:** Deliver the four banked desktop-feedback todos: mouse click opens the scrub view, gallery scroll stops stalling, UI text becomes readable, and the window resizes with content reflow.
+- **Depends on:** nothing — the app code is on master (PR #24 merged); phase 01's FX loop closes independently
+- **Requirements:** DUX-01 … DUX-05
+- **Success criteria** (what must be TRUE):
+  1. Clicking an MP4 tile in the gallery opens the scrub view with a mouse click (todo 01).
+  2. Scrolling across the gallery shows no visible stall per scroll notch (todo 02).
+  3. Gallery/scrub UI text is readable at desktop scale — caption and bar sizes raised off the ≤ 12 px spec (todo 03).
+  4. Dragging the window edge resizes it and the grid/bars reflow (todo 04).
+
+Plans:
+- [x] 02-01: Click-to-open — fix gallery + scrub press/hover sequencing so a mouse click opens the scrub view (DUX-01)
+- [x] 02-02: Resizable window — FLAG_WINDOW_RESIZABLE + reflow verification (DUX-05)
+- [x] 02-03: Scroll stops stalling — thumbnail decode off the render thread via a bounded worker (DUX-02)
+- [x] 02-04: DPI-aware UI — content-scale sizing + readable font floors, whole UI (DUX-03, DUX-04)
+
 ## Progress
 
 | Phase | Plans complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 01 `live-photo-v1` | 0/8 | Planned | — |
+| 02 `desktop-ux-fixes` | 0/4 | Planned | — |
 
 <!--
 Conventions:

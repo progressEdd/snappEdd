@@ -22,6 +22,16 @@
 | SNAP-14 | The scrub view's filmstrip shows deduplicated unique frames of the clip (perceptual-hash dedupe), navigable by tap/click and arrow keys | 01-live-photo-v1 | Pending |
 | SNAP-15 | The filmstrip badges the most horizon-level frames — per-frame tilt estimation surfaces which frames to pick | 01-live-photo-v1 | Pending |
 
+## v2 requirements (phase 02: desktop-ux-fixes)
+
+| ID | Requirement | Phase | Status |
+|-------|-------------------------------------------|---------|---------|
+| DUX-01 | A mouse click on a gallery tile (including MP4 clips) opens the scrub view; drag-scroll and the <8 px drag-vs-click threshold keep working | 02-desktop-ux-fixes | Pending |
+| DUX-02 | Scrolling across the gallery shows no visible stall per scroll notch | 02-desktop-ux-fixes | Pending |
+| DUX-03 | Gallery, scrub, and prompt UI text is readable at desktop scale — caption and bar sizes raised off the ≤ 12 px spec | 02-desktop-ux-fixes | Pending |
+| DUX-04 | The UI is DPI-aware — fonts, tiles, and spacing scale together with the display's content scale (whole UI), so the interface is physically consistent across displays | 02-desktop-ux-fixes | Pending |
+| DUX-05 | Dragging the window edge resizes the window and the grid/bars reflow to fit the new size | 02-desktop-ux-fixes | Pending |
+
 ## Deferred (v2+)
 
 - macOS, Windows, and iOS platform support — deferred because v1 targets Linux + Android only.
