@@ -13,7 +13,10 @@ package app
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import rl "vendor:raylib"
 
 MediaKind :: enum { JPG, MP4, Other }
@@ -199,7 +202,11 @@ thumb_for :: proc(c: ^AppState, e: Entry) -> Maybe(rl.Texture2D) {
 	return tex
 }
 
-// decode_thumb decodes + downscales + uploads one entry's thumbnail.
+// decode_thumb decodes + downscales + uploads one entry's thumbnail — the
+// synchronous composition the scratch harnesses (stallbench) and any
+// non-scroll caller use. The decode itself lives in decode_thumb_rgba (the
+// worker's entry point); only the texture upload happens here, on the main
+// thread (raylib's GL context belongs to the main thread alone).
 //
 // Decode-path decision (plan Task 2 left it open — "pick whichever benchmarks
 // faster on the corpus; document in summary"): stb has no decode-time
@@ -209,37 +216,53 @@ thumb_for :: proc(c: ^AppState, e: Entry) -> Maybe(rl.Texture2D) {
 // box scale ≈ tens of ms/JPG — each under the 200 ms-per-visible-tile bar,
 // and the LRU cache makes repeats free.
 decode_thumb :: proc(e: Entry) -> (rl.Texture2D, bool) {
+	rgba, w, h, ok := decode_thumb_rgba(e)
+	if !ok { return rl.Texture2D{}, false }
+	defer delete(rgba) // upload copies the pixels; the buffer is ours to free
+	tex := upload_rgba_texture(rgba, w, h)
+	return tex, tex.id != 0
+}
+
+// decode_thumb_rgba — decode + box-downscale to THUMB_W, NO texture upload:
+// the thumb worker's entry point (runs off the main thread; 02-03).
+//
+// Threading notes (02-03 Task 2 pitfalls, honored here):
+//   - Allocations go through the ambient context — the worker loop runs
+//     under the worker thread's own context (Odin gives each thread a
+//     context via thread.create_and_start), so nothing here ever frees
+//     main-context memory. The returned `rgba` buffer is owned by whoever
+//     calls: the main thread frees it after upload.
+//   - decode_frame_full opens its own ffmpeg session per call — no shared
+//     ffmpeg state, safe across threads.
+//   - stb_image is stateless per stbi_load call — likewise safe.
+decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 	switch e.kind {
 	case .JPG:
 		c_path, cerr := strings.clone_to_cstring(e.path)
-		if cerr != nil { return rl.Texture2D{}, false }
+		if cerr != nil { return nil, 0, 0, false }
 		defer mem.free(rawptr(c_path))
-		w, h, comp: i32
-		data := stbi_load(c_path, &w, &h, &comp, 4) // req=4 → RGBA, no conversion later
-		if data == nil { return rl.Texture2D{}, false }
-		n := int(w) * int(h) * 4
+		iw, ih, comp: i32
+		data := stbi_load(c_path, &iw, &ih, &comp, 4) // req=4 → RGBA, no conversion later
+		if data == nil { return nil, 0, 0, false }
+		n := int(iw) * int(ih) * 4
 		buf := make([]u8, n)
 		mem.copy(rawptr(&buf[0]), data, n)
 		stbi_image_free(data)
 		defer delete(buf)
-		rgba, tw, th := scale_box(buf, w, h, 4, THUMB_W)
-		defer delete(rgba)
-		tex := upload_rgba_texture(rgba, tw, th)
-		return tex, tex.id != 0
+		out, tw, th := scale_box(buf, iw, ih, 4, THUMB_W)
+		return out, tw, th, true
 	case .MP4:
 		// First frame at native res (01-02 decode module), then downscale.
 		// Container open + h264 frame-0 decode dominate; measured ≈ 100–150 ms.
 		frame, err := decode_frame_full(e.path, 0)
-		if err != "" { return rl.Texture2D{}, false }
+		if err != "" { return nil, 0, 0, false }
 		defer delete(frame.rgb)
-		rgba, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, THUMB_W)
-		defer delete(rgba)
-		tex := upload_rgba_texture(rgba, tw, th)
-		return tex, tex.id != 0
+		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, THUMB_W)
+		return out, tw, th, true
 	case .Other:
-		return rl.Texture2D{}, false
+		return nil, 0, 0, false
 	}
-	return rl.Texture2D{}, false
+	return nil, 0, 0, false
 }
 
 // scale_box box-downsamples src (src_w × src_h pixels, `channels` bytes each)
@@ -296,6 +319,163 @@ upload_rgba_texture :: proc(rgba: []u8, w, h: i32) -> rl.Texture2D {
 		format  = rl.PixelFormat.UNCOMPRESSED_R8G8B8A8,
 	}
 	return rl.LoadTextureFromImage(img)
+}
+
+// ---------------------------------------------------------------------------
+// Thumb decode worker (02-03 Task 2): ffmpeg/stb decode + box-downscale off
+// the render thread; the main thread only uploads finished RGBA buffers.
+// ---------------------------------------------------------------------------
+
+THUMB_WORKER_CAP :: 128 // bounded queue: one screen+margin of tiles, never more
+
+ThumbRequest :: struct { path: string, kind: MediaKind, } // path aliases c.entries (session-stable)
+ThumbResult  :: struct { path: string, ok: bool, rgba: []u8, w, h: i32, }
+
+thumb_worker :: struct {
+	mutex:   sync.Mutex,
+	cond:    sync.Cond,
+	pending: [dynamic]ThumbRequest, // main → worker
+	done:    [dynamic]ThumbResult,  // worker → main
+	quit:    bool,
+	running: bool,
+}
+tw: thumb_worker
+tw_thread: ^thread.Thread
+
+// thumb_worker_loop — the worker body. Idles on cond_wait when the queue is
+// empty (no polling). Runs under the worker thread's own context (created by
+// thread.create_and_start), so its allocations never touch main-context
+// memory; job `path` strings alias c.entries (stable for the session) and are
+// never freed here. decode_frame_full opens its own ffmpeg session per call —
+// no shared ffmpeg state across threads.
+thumb_worker_loop :: proc() {
+	sync.mutex_lock(&tw.mutex)
+	for !tw.quit {
+		for len(tw.pending) == 0 && !tw.quit { sync.cond_wait(&tw.cond, &tw.mutex) }
+		if tw.quit || len(tw.pending) == 0 { break }
+		req := tw.pending[0]
+		// Manual front-removal (the evict_thumbs_beyond_cap pattern — Odin has
+		// no delete_remove_front): shift the slice down by one.
+		for i := 1; i < len(tw.pending); i += 1 { tw.pending[i-1] = tw.pending[i] }
+		resize(&tw.pending, len(tw.pending)-1)
+		sync.mutex_unlock(&tw.mutex)
+		// Decode happens lock-free — the worker's own thread + context.
+		rgba, w, h, ok := decode_thumb_rgba(Entry{path = req.path, kind = req.kind})
+		sync.mutex_lock(&tw.mutex)
+		append(&tw.done, ThumbResult{path = req.path, ok = ok, rgba = rgba, w = w, h = h})
+		sync.cond_signal(&tw.cond)
+	}
+	sync.mutex_unlock(&tw.mutex)
+}
+
+// thumb_worker_start spawns the worker thread when it is not already running.
+// Called once from main before the frame loop.
+thumb_worker_start :: proc() {
+	if tw.running { return }
+	tw.quit = false
+	tw.running = true
+	tw_thread = thread.create_and_start(thumb_worker_loop, nil, .Normal, false, "thumb_worker")
+}
+
+// thumb_worker_stop shuts the worker down: quit flag + broadcast wakes it from
+// cond_wait, thread.destroy joins it and frees the thread, then any results
+// still queued are drained — their rgba buffers deleted (the main thread owns
+// freeing worker-decoded buffers; upload copies pixels, so nothing dangles).
+// Called via defer from main after the frame loop.
+thumb_worker_stop :: proc() {
+	if !tw.running { return }
+	sync.mutex_lock(&tw.mutex)
+	tw.quit = true
+	sync.cond_broadcast(&tw.cond)
+	sync.mutex_unlock(&tw.mutex)
+	thread.destroy(tw_thread) // destroy = join + free (self_cleanup was false)
+	tw_thread = nil
+	// Drain anything the worker finished after the last collect. delete()
+	// leaves the header stale here — zero it so a future start() is clean.
+	for r in tw.done {
+		if len(r.rgba) > 0 { delete(r.rgba) }
+	}
+	delete(tw.done)
+	tw.done = {}
+	delete(tw.pending) // paths alias c.entries — nothing to free
+	tw.pending = {}
+	tw.running = false
+}
+
+thumb_pending: map[string]bool
+
+// thumb_worker_request enqueues a cache miss for the worker: skipped when the
+// path is already cached, negatively cached, already pending, or when the
+// bounded queue is at THUMB_WORKER_CAP (one screen+margin of tiles — drops
+// are fine, the next frame re-requests what is still visible).
+thumb_worker_request :: proc(c: ^AppState, e: Entry) {
+	if _, ok := c.thumbs[e.path]; ok { return } // cached
+	if c.thumb_bad != nil && e.path in c.thumb_bad { return } // negatively cached
+	if thumb_pending != nil && e.path in thumb_pending { return } // already queued
+	if len(tw.pending) >= THUMB_WORKER_CAP { return } // bounded queue
+	if thumb_pending == nil { thumb_pending = make(map[string]bool) }
+	thumb_pending[e.path] = true
+	sync.mutex_lock(&tw.mutex)
+	append(&tw.pending, ThumbRequest{path = e.path, kind = e.kind})
+	sync.cond_signal(&tw.cond)
+	sync.mutex_unlock(&tw.mutex)
+}
+
+// thumb_worker_collect drains finished decodings ON THE MAIN THREAD: ok →
+// upload_rgba_texture (GL context lives here) + insert c.thumbs + append
+// thumb_order + evict_thumbs_beyond_cap; !ok → thumb_bad negative cache. The
+// thumb_pending flag clears either way, and each result's rgba is deleted
+// after upload (upload copies the pixels).
+thumb_worker_collect :: proc(c: ^AppState) {
+	// Swap the done list out under the lock, then process it lock-free.
+	// NOTE: swap — not snapshot+delete: in this Odin build delete() on a
+	// [dynamic] frees the buffer but leaves the header stale (data/len/cap
+	// unchanged), so a later append would realloc freed memory. The zero
+	// literal resets the header; the old buffer is freed once, below.
+	sync.mutex_lock(&tw.mutex)
+	batch := tw.done
+	tw.done = {}
+	sync.mutex_unlock(&tw.mutex)
+	for r in batch {
+		thumb_pending_clear(r.path) // Odin maps have no single-key delete — rebuild (see evict_thumbs_beyond_cap)
+		if r.ok {
+			tex := upload_rgba_texture(r.rgba, r.w, r.h)
+			delete(r.rgba)
+			if tex.id != 0 {
+				if c.thumbs == nil { c.thumbs = make(map[string]rl.Texture2D) }
+				if _, exists := c.thumbs[r.path]; !exists {
+					c.thumbs[r.path] = tex
+					append(&c.thumb_order, r.path)
+					evict_thumbs_beyond_cap(c)
+				}
+				// Duplicate landing (evicted + re-requested before this frame):
+				// the texture is redundant — drop it.
+			} else if tex.id == 0 {
+				// Upload failed (GL gone / bad buffer): negative-cache like a
+				// decode failure so it is not re-requested every frame.
+				if c.thumb_bad == nil { c.thumb_bad = make(map[string]bool) }
+				c.thumb_bad[r.path] = true
+			}
+		} else {
+			if len(r.rgba) > 0 { delete(r.rgba) }
+			if c.thumb_bad == nil { c.thumb_bad = make(map[string]bool) }
+			c.thumb_bad[r.path] = true
+		}
+	}
+	delete(batch)
+}
+
+// thumb_pending_clear removes path from the pending set (map rebuild — Odin
+// maps have no single-key delete; the set is bounded by THUMB_WORKER_CAP).
+thumb_pending_clear :: proc(path: string) {
+	if thumb_pending == nil { return }
+	if !(path in thumb_pending) { return }
+	fresh := make(map[string]bool)
+	for k, v in thumb_pending {
+		if k != path { fresh[k] = v }
+	}
+	delete(thumb_pending)
+	thumb_pending = fresh
 }
 
 // touch_thumb_order moves path to the LRU back (most-recently-used end), so a
