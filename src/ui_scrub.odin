@@ -100,6 +100,16 @@ base_of :: proc(path: string) -> string {
 	return base
 }
 
+// unload_scrub_textures — drop every cached filmstrip texture and nil the
+// map (the teardown ensure_scrub_clip performs on clip change). set_transform
+// performs it on a transform edit so strip_texture rebuilds transformed.
+unload_scrub_textures :: proc() {
+	if scrub.textures != nil {
+		for _, t in scrub.textures { rl.UnloadTexture(t) }
+		scrub.textures = nil
+	}
+}
+
 // ensure_scrub_clip (re)initializes the session when the open clip changed:
 // preview_for(clip, 720) via the app cache, then unique_frame_indices +
 // level_badges computed ONCE per clip. The strip is cache-owned — it stays
@@ -109,10 +119,7 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	if scrub.initialized && scrub.clip_path == c.scrub_path { return }
 
 	// Fresh clip: drop the previous clip's textures.
-	if scrub.textures != nil {
-		for _, t in scrub.textures { rl.UnloadTexture(t) }
-		scrub.textures = nil
-	}
+	unload_scrub_textures()
 	scrub.clip_path = c.scrub_path
 	scrub.initialized = true
 	scrub.uniques = nil
@@ -173,6 +180,14 @@ strip_texture :: proc(slot: int) -> Maybe(rl.Texture2D) {
 	if t, ok := scrub.textures[slot]; ok { return t }
 	f := scrub.strip[scrub.uniques[slot]]
 	rgba, tw, th := scale_box(f.rgb, f.width, f.height, 3, f.width)
+	// VFX-05 (03-04): the filmstrip shows the clip in its stored orientation
+	// — apply the per-clip transform before upload (same fixed order as the
+	// save path, so strip and saved JPEG never disagree).
+	if t := transform_for(scrub.clip_path); t.rotate90 != 0 || t.mirror || t.flip {
+		tout, tow, toh := transform_frame_rgb(rgba, int(tw), int(th), t)
+		delete(rgba)
+		rgba, tw, th = tout, i32(tow), i32(toh)
+	}
 	defer delete(rgba)
 	tex := upload_rgba_texture(rgba, tw, th)
 	if tex.id == 0 { return nil }
@@ -599,6 +614,19 @@ scrub_save_current :: proc(c: ^AppState) {
 	if derr != "" {
 		scrub.status_error = derr
 		return
+	}
+
+	// 3b. VFX-05 (03-04): bake the clip's stored transform into the full-res
+	//     pixels BEFORE encode — the saved JPEG carries the orientation. The
+	//     lifted PANA APP1 is spliced as-is: Orientation stays 1/absent; never
+	//     bake pixels AND write a non-1 tag (that double-rotates — the hazard
+	//     Immich's decode comment warns about, research set D finding 3).
+	if t := transform_for(scrub.clip_path); t.rotate90 != 0 || t.mirror || t.flip {
+		tout, tow, toh := transform_frame_rgb(frame.rgb, int(frame.width), int(frame.height), t)
+		delete(frame.rgb)
+		frame.rgb = tout
+		frame.width = i32(tow)
+		frame.height = i32(toh)
 	}
 	defer delete(frame.rgb)
 

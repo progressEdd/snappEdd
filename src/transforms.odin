@@ -166,4 +166,55 @@ set_transform :: proc(path: string, t: ClipTransform) {
 			fmt.eprintf("transforms: write failed for %s\n", store)
 		}
 	}
+
+	// A transform change invalidates the filmstrip: drop every cached strip
+	// texture so strip_texture rebuilds from the transformed pixels (03-04
+	// Task 2; the 03-05 controls call set_transform from the UI thread).
+	unload_scrub_textures()
+}
+// ---------------------------------------------------------------------------
+// Pixel transform (03-04 Task 2) — applied at render time (filmstrip) AND
+// baked into JPEG pixels at save; one order everywhere so the two never
+// disagree.
+// ---------------------------------------------------------------------------
+
+// transform_frame_rgb — single deterministic order: rotate CW^k, then
+// mirror, then flip. One order everywhere (render AND save) so the filmstrip
+// and the saved JPEG never disagree. Returns a new buffer; caller owns it.
+//
+// Channel count follows the input: RGB24 (len == w*h*3 — the save path) or
+// RGBA32 (len == w*h*4 — the filmstrip path); the transform is
+// channel-agnostic. rotate90 steps: k=1 → (w,h)→(h,w); k=2 → (w,h);
+// k=3 → (h,w). mirror: x → w-1-x ; flip: y → h-1-y. Applied in the fixed
+// order above.
+transform_frame_rgb :: proc(src: []u8, w, h: int, t: ClipTransform) -> (rgba_out: []u8, ow, oh: int) {
+	if w <= 0 || h <= 0 { return }
+	ch := len(src) / (w * h)
+	if ch != 3 && ch != 4 { return } // not a frame this transform knows
+	k := ((t.rotate90 % 4) + 4) % 4
+	// Output dims after rotate CW^k (one quarter turn swaps w/h).
+	ow, oh = w, h
+	if k == 1 || k == 3 { ow, oh = h, w }
+	rgba_out = make([]u8, ow*oh*ch)
+	for sy := 0; sy < h; sy += 1 {
+		for sx := 0; sx < w; sx += 1 {
+			// 1. rotate CW^k: one quarter turn maps (x,y) → (H-1-y, x)
+			//    with dims (W,H) → (H,W); apply it k times.
+			x, y := sx, sy
+			cw, chh := w, h
+			for i := 0; i < k; i += 1 {
+				nx := chh - 1 - y
+				ny := x
+				x, y = nx, ny
+				cw, chh = chh, cw
+			}
+			// 2. mirror (horizontal), then 3. flip (vertical) — fixed order.
+			if t.mirror { x = cw - 1 - x }
+			if t.flip   { y = chh - 1 - y }
+			si := (sy*w + sx)*ch
+			di := (y*ow + x)*ch
+			for c := 0; c < ch; c += 1 { rgba_out[di + c] = src[si + c] }
+		}
+	}
+	return
 }
