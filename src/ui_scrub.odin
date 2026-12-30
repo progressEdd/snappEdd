@@ -136,8 +136,8 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	// pinch gesture reset alongside the other session resets.
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
-	scrub.fullres_idx = -1
 	scrub.pinch_dist = 0
+	release_scrub_fullres() // clip change frees the lazy full-res slot (Task 2)
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
 	scrub.output_focus = false
 	scrub.status_error = ""
@@ -171,11 +171,14 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 // rebuilds from the (possibly transformed) strip on the next frame. Called
 // by set_transform (src/transforms.odin) on every transform edit — VFX-05
 // (03-04 Task 2): a transform change must re-render the filmstrip.
+// VFX-06 (03-06 Task 2): the lazy full-res slot invalidates on the same
+// signal — the zoom view must re-render from the transformed pixels too.
 invalidate_scrub_textures :: proc() {
 	if scrub.textures != nil {
 		for _, t in scrub.textures { rl.UnloadTexture(t) }
 		scrub.textures = nil
 	}
+	release_scrub_fullres()
 }
 
 // strip_texture uploads (once per unique slot) the RGBA texture for a
@@ -200,6 +203,58 @@ strip_texture :: proc(slot: int) -> Maybe(rl.Texture2D) {
 	if tex.id == 0 { return nil }
 	scrub.textures[slot] = tex
 	return tex
+}
+
+// ---------------------------------------------------------------------------
+// Lazy full-res slot (VFX-06, 03-06 Task 2; research set E shape B): ONE
+// full-res texture (~31.2 MiB RGBA at native 3504×2336), served lazily on
+// zoom-in, unloaded on clip change and on zoom exit. Interactive frame
+// stepping stays on the 720 px strip — the slot never follows j/k steps.
+// ---------------------------------------------------------------------------
+
+// ensure_fullres — decode the current clip frame at native resolution
+// (decode_frame_full, src/decode.odin — from-clip-start with no seeking,
+// "< 1 s" per the in-repo comment; acceptable for the lazy zoom path, which
+// loads on zoom-in rather than per frame step), apply the clip transform
+// (transform_frame_rgb, 03-04 — same fixed order as the strip and the save
+// path), upload once. Returns the cached texture when fullres_idx already
+// matches the frame index.
+ensure_fullres :: proc(c: ^AppState) -> Maybe(rl.Texture2D) {
+	if len(scrub.uniques) == 0 { return nil }
+	idx := scrub.uniques[scrub.current_unique]
+	if scrub.fullres.id != 0 && scrub.fullres_idx == idx { return scrub.fullres }
+	// Slot occupied by another frame (or stale) — free it before decoding
+	// the replacement (the slot holds exactly one texture, ever).
+	release_scrub_fullres()
+	frame, derr := decode_frame_full(scrub.clip_path, cast(i32) idx)
+	if derr != "" { return nil }
+	defer delete(frame.rgb)
+	// scale_box with dst_w == source width is the identity box pass that
+	// converts RGB24 → RGBA32 (raylib's format) — the same move as
+	// strip_texture.
+	rgba, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, frame.width)
+	if t := transform_for(scrub.clip_path); !transform_is_identity(t) {
+		trgba, new_w, new_h := transform_frame_rgb(rgba, int(tw), int(th), t)
+		delete(rgba)
+		rgba, tw, th = trgba, i32(new_w), i32(new_h)
+	}
+	defer delete(rgba)
+	tex := upload_rgba_texture(rgba, tw, th)
+	if tex.id == 0 { return nil }
+	scrub.fullres = tex
+	scrub.fullres_idx = idx
+	return tex
+}
+
+// release_scrub_fullres — unload the single full-res slot (idempotent, id-0
+// safe) and reset the cache key. Unload lifecycle (03-06 Task 2): clip
+// change (ensure_scrub_clip), zoom exit (set_scrub_zoom when zoom returns to
+// ≤ 1.0; unwind_scrub_zoom on Esc), and transform change
+// (invalidate_scrub_textures — the same invalidation as scrub.textures).
+release_scrub_fullres :: proc() {
+	if scrub.fullres.id != 0 { rl.UnloadTexture(scrub.fullres) }
+	scrub.fullres = rl.Texture2D{}
+	scrub.fullres_idx = -1
 }
 
 // ---------------------------------------------------------------------------
@@ -229,12 +284,13 @@ set_scrub_zoom :: proc(z: f32) {
 	if nz < 1.0 { nz = 1.0 }
 	if scrub.fullres.id != 0 && scrub_preview_box.width > 0 && scrub_preview_box.height > 0 {
 		sc := min(f32(scrub_preview_box.width)/f32(scrub.fullres.width), f32(scrub_preview_box.height)/f32(scrub.fullres.height))
-		if sc > 0 && nz > 1.0/sc { nz = 1.0/sc }
+		// Native bound, never below fit: 1.0/sc screen px per texel.
+		if sc > 0 { nz = min(nz, max(1.0/sc, 1.0)) }
 	}
 	scrub.zoom = nz
 	if scrub.zoom <= 1.0 {
 		scrub.pan = rl.Vector2{0, 0}
-		scrub.fullres_idx = -1
+		release_scrub_fullres() // zoom exit frees the full-res slot (Task 2)
 	}
 }
 
@@ -244,7 +300,7 @@ set_scrub_zoom :: proc(z: f32) {
 unwind_scrub_zoom :: proc() {
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
-	scrub.fullres_idx = -1
+	release_scrub_fullres() // Esc zoom-exit frees the full-res slot (Task 2)
 }
 
 // clamp_scrub_pan — keeps the zoomed frame's edges from being dragged past
@@ -729,7 +785,7 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 	sp := (^ScrubPayload)(payload_ptr)
 	box := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
 	if sp.slot == -1 {
-		draw_scrub_preview(box)
+		draw_scrub_preview(c, box)
 	} else if sp.slot == -2 {
 		draw_scrub_output_box(c, box)
 	} else {
@@ -738,9 +794,47 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 }
 
 // draw_scrub_preview — the current unique frame, aspect-fit (letterboxed)
-// inside preview_area.
-draw_scrub_preview :: proc(box: rl.Rectangle) {
+// inside preview_area. While zoomed (VFX-06, 03-06 Task 2) the letterbox
+// path switches to the lazy full-res texture instead of the 720 px strip:
+// the frame is centered in preview_area plus pan, dest = fit-size × zoom,
+// and the effective scale is clamped so the draw never exceeds 1 screen px
+// per texel — beyond native resolution (research set E: fit draws ~924–1344
+// px from native 3504, so ≈2.6–3.8× before camera-limited pixelation) the
+// zoom clamps to the native bound instead of magnifying blur. The filmstrip
+// keeps drawing 720 px strip textures as today — the full-res slot is
+// zoom-view-only.
+draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
 	if len(scrub.uniques) == 0 { return }
+	if scrub.zoom > 1.0 {
+		if t := ensure_fullres(c); t != nil {
+			tex := t.?
+			sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+			if sc > 0 {
+				// Effective scale: fit × zoom, clamped to ≤ 1 screen px per
+				// texel (never below fit, never past the native bound).
+				eff := min(scrub.zoom, max(1.0/sc, 1.0))
+				scrub.last_dw = f32(tex.width) * sc * eff
+				scrub.last_dh = f32(tex.height) * sc * eff
+				clamp_scrub_pan() // pan clamps against the drawn frame edges
+				dw, dh := scrub.last_dw, scrub.last_dh
+				cx := box.x + box.width*0.5 + scrub.pan.x
+				cy := box.y + box.height*0.5 + scrub.pan.y
+				dst := rl.Rectangle{cx - dw*0.5, cy - dh*0.5, dw, dh}
+				src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+				// Scissored to preview_area — a zoomed frame must never bleed
+				// over the transform bar or filmstrip.
+				rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
+				rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+				rl.EndScissorMode()
+				return
+			}
+		} else {
+			// Full-res decode failed — unwind instead of retrying every frame;
+			// the status line carries the error ("save feedback = status line").
+			unwind_scrub_zoom()
+			scrub.status_error = fmt.aprintf("zoom: full-res decode failed (%s)", scrub_basename(scrub.clip_path))
+		}
+	}
 	t := strip_texture(scrub.current_unique)
 	if t == nil {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
