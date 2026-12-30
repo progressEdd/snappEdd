@@ -330,8 +330,22 @@ handle_scrub_input :: proc(c: ^AppState) {
 	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
 	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
 	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
+	// --- zoom key bindings (03-06 Task 1; VFX-06 decision 13) — Ctrl+Plus /
+	// Ctrl+Minus step zoom by 1.25×; scrub_set_zoom applies the same clamps as
+	// the wheel (≥ 1.0, snap-back to fit zeroes pan). Plus is the Equal key on
+	// the US layout (no numpad-plus binding exists in the raylib bindings).
+	if rl.IsKeyDown(.LEFT_CONTROL) {
+		if rl.IsKeyPressed(.EQUAL) { scrub_set_zoom(scrub.zoom * 1.25) }
+		if rl.IsKeyPressed(.MINUS) { scrub_set_zoom(scrub.zoom / 1.25) }
+	}
 	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
-		c.view = .Gallery
+		if scrub.zoom > 1.0 {
+			// Esc unwinds zoom before it leaves the view (decision 13).
+			scrub.zoom = 1.0
+			scrub.pan = rl.Vector2{0, 0}
+		} else {
+			c.view = .Gallery
+		}
 	}
 }
 

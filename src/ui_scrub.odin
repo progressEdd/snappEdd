@@ -78,6 +78,10 @@ ScrubSession :: struct {
 	output_focus:  bool,     // output field takes typed characters while focused
 	status_error:  string,   // last error (replaces the status line)
 	saved_name:    string,   // last saved basename ("· saved <name>" suffix)
+	zoom:        f32,       // 1.0 = fit-to-preview; > 1.0 while zoomed in
+	pan:         rl.Vector2, // pan offset in screen px (zoomed state)
+	fullres:     rl.Texture2D, // lazy full-res texture for the current frame (id 0 = none)
+	fullres_idx: int,      // clip frame index fullres belongs to (-1 = none)
 }
 
 scrub: ScrubSession
@@ -108,6 +112,49 @@ unload_scrub_textures :: proc() {
 		for _, t in scrub.textures { rl.UnloadTexture(t) }
 		scrub.textures = nil
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Zoom / pan helpers (03-06 Task 1, VFX-06 decision 13) — in-place zoom
+// inside the scrub view. zoom 1.0 = fit-to-preview; > 1.0 while zoomed in,
+// pan carries the drag offset in screen px. Every zoom mutation converges on
+// scrub_set_zoom, which clamps to ≥ 1.0 and snaps back to fit (pan zeroed)
+// when zoomed out past 1.0.
+// ---------------------------------------------------------------------------
+
+scrub_set_zoom :: proc(z: f32) {
+	if z <= 1.0 {
+		// Zoom-out past fit snaps back to fit: zoom unwinds, pan resets.
+		if scrub.zoom > 1.0 {
+			scrub.zoom = 1.0
+			scrub.pan = rl.Vector2{0, 0}
+		}
+		return
+	}
+	scrub.zoom = z
+}
+
+// clamp_scrub_pan — clamp pan so the drawn frame's edges cannot be dragged
+// past the preview-area center (03-06 Task 1): per axis |pan| ≤ half the
+// drawn size, drawn size = fit size × zoom (fit taken from the current
+// strip texture's aspect — the filmstrip and the preview never disagree on
+// orientation).
+clamp_scrub_pan :: proc(box: rl.Rectangle) {
+	if scrub.zoom <= 1.0 {
+		scrub.pan = rl.Vector2{0, 0}
+		return
+	}
+	t := strip_texture(scrub.current_unique)
+	if t == nil { return }
+	tex := t.?
+	sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+	clamp_pan_scrub(f32(tex.width)*sc*scrub.zoom, f32(tex.height)*sc*scrub.zoom)
+}
+
+// clamp_pan_scrub — the pan clamp itself (drawn dest size in screen px).
+clamp_pan_scrub :: proc(dw, dh: f32) {
+	scrub.pan.x = min(max(scrub.pan.x, -dw/2), dw/2)
+	scrub.pan.y = min(max(scrub.pan.y, -dh/2), dh/2)
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +213,12 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.output_focus = false
 	scrub.status_error = ""
 	scrub.saved_name = ""
+	// Zoom resets on clip change (03-06): the new clip opens at fit.
+	scrub.zoom = 1.0
+	scrub.pan = rl.Vector2{0, 0}
+	scrub.fullres = rl.Texture2D{}
+	scrub.fullres_idx = -1
+	pinch_prev_dist = 0
 
 	strip := preview_for(&preview_cache, c.scrub_path, SCRUB_PREVIEW_W)
 	if strip == nil {
@@ -487,6 +540,7 @@ scrub_press_slot: int = -1
 scrub_press_pos:  rl.Vector2
 strip_dragging: bool = false
 drag_moved: bool = false
+pinch_prev_dist: f32 = 0 // two-finger pinch: previous inter-point distance (0 = no gesture)
 
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
 	if c.view != .Scrub { return }
@@ -535,6 +589,59 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if clicked_outside { scrub.output_focus = false }
 	}
 
+	// --- zoom inputs (03-06 Task 1): Ctrl+wheel, two-finger pinch, drag-pan.
+	// The preview-area box is hit-tested from this frame's commands (same id
+	// pattern as the filmstrip search below).
+	in_preview := false
+	preview_box := rl.Rectangle{}
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.id == clay.ID("preview_area").id {
+			preview_box = rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			in_preview = point_in_box(mouse, preview_box)
+			break
+		}
+	}
+
+	// Ctrl+wheel zoom — wheel-down (negative y) zooms IN:
+	// zoom *= pow(1.25, -wheel.y), gated on Left Ctrl; scrub_set_zoom clamps
+	// to ≥ 1.0 and snaps back to fit (pan zeroed) on zoom-out.
+	if rl.IsKeyDown(.LEFT_CONTROL) {
+		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
+			scrub_set_zoom(scrub.zoom * f32(math.pow(1.25, f64(-wheel))))
+		}
+	}
+
+	// Two-finger pinch (touch) — manual distance-ratio scaling: while 2 touch
+	// points are down inside the preview area, zoom scales by new/prev
+	// inter-point distance. Mid-gesture the drag-pan and the filmstrip
+	// drag-scroll stay disabled (pinch_active gates them below).
+	pinch_active := false
+	if rl.GetTouchPointCount() >= 2 {
+		p0 := rl.GetTouchPosition(0)
+		p1 := rl.GetTouchPosition(1)
+		if point_in_box(p0, preview_box) && point_in_box(p1, preview_box) {
+			pinch_active = true
+			dist := rl.Vector2Distance(p0, p1)
+			if pinch_prev_dist > 0 && dist > 0 {
+				scrub_set_zoom(scrub.zoom * dist/pinch_prev_dist)
+			}
+			pinch_prev_dist = dist
+		}
+	} else if pinch_prev_dist != 0 {
+		pinch_prev_dist = 0 // gesture ended — reset the tracker
+	}
+
+	// Drag-pan while zoomed: a left-drag inside the preview area moves pan by
+	// the mouse delta (screen px), clamped so the frame edges cannot be
+	// dragged past the preview-area center beyond fit. Pinch suppresses it.
+	if scrub.zoom > 1.0 && !pinch_active && in_preview && button_down {
+		d := rl.GetMouseDelta()
+		scrub.pan.x += d.x
+		scrub.pan.y += d.y
+		clamp_scrub_pan(preview_box)
+	}
+
 	// Filmstrip drag-scroll + horizontal wheel (app-owned strip_scroll_x).
 	in_strip := false
 	for i := i32(0); i < commands.length; i += 1 {
@@ -549,7 +656,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if wheel := rl.GetMouseWheelMoveV(); wheel.x != 0 {
 			scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - wheel.x * ui(60))
 		}
-		if button_down {
+		if button_down && !pinch_active { // mid-pinch: no filmstrip drag-scroll (03-06)
 			if d := rl.GetMouseDelta(); d.x != 0 {
 				scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - d.x)
 				drag_moved = true
