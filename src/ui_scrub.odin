@@ -279,6 +279,57 @@ build_scrub :: proc(c: ^AppState) {
 			custom = {customData = rawptr(&scrub_preview_payload)},
 		}) {}
 
+		// --- scrub_transform_bar (VFX-05, CONTEXT decision 12): always-visible
+		// row between preview and filmstrip — rotate-left / rotate-right /
+		// mirror / flip. Same bar vocabulary as the save_button row: dark-theme
+		// Clay colors only, STATUS_H-scale chrome, COLOR_TILE_BG-family
+		// background. Mirror/flip carry COLOR_ACCENT while the clip's stored
+		// transform has the flag set; the rotate buttons are stateless (they
+		// step).
+		xform_t := transform_for(scrub.clip_path)
+		mir_bg := COLOR_BAR
+		if xform_t.mirror { mir_bg = COLOR_ACCENT }
+		mir_fg := COLOR_TEXT
+		if xform_t.mirror { mir_fg = COLOR_BACKGROUND }
+		flip_bg := COLOR_BAR
+		if xform_t.flip { flip_bg = COLOR_ACCENT }
+		flip_fg := COLOR_TEXT
+		if xform_t.flip { flip_fg = COLOR_BACKGROUND }
+		if clay.UI(clay.ID("scrub_transform_bar"))({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(STATUS_H)))},
+				childAlignment = {x = .Center, y = .Center},
+				childGap = u16(ui(10)),
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
+			},
+			backgroundColor = clay_color(COLOR_TILE_BG),
+		}) {
+			if clay.UI(clay.ID("xform_rot_ccw"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(COLOR_BAR),
+			}) {
+				clay.TextStatic("ROT CCW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13))})
+			}
+			if clay.UI(clay.ID("xform_rot_cw"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(COLOR_BAR),
+			}) {
+				clay.TextStatic("ROT CW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13))})
+			}
+			if clay.UI(clay.ID("xform_mirror"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(mir_bg),
+			}) {
+				clay.TextStatic("MIRROR", {textColor = clay_color(mir_fg), fontSize = u16(ui(13))})
+			}
+			if clay.UI(clay.ID("xform_flip"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(flip_bg),
+			}) {
+				clay.TextStatic("FLIP", {textColor = clay_color(flip_fg), fontSize = u16(ui(13))})
+			}
+		}
+
 		// --- filmstrip_scroll: horizontal, app-owned scroll offset ---
 		if clay.UI(clay.ID("filmstrip_scroll"))({
 			layout = {
@@ -353,6 +404,37 @@ build_scrub :: proc(c: ^AppState) {
 }
 
 // ---------------------------------------------------------------------------
+// Transform step helpers (03-05): the transform bar's buttons and the scrub
+// key map (app.odin) both converge here. Each helper reads the open clip's
+// stored transform, applies the step, persists via set_transform (write-
+// through to ~/.local/state/snappEdd/transforms.tsv), and invalidates
+// scrub.textures so the strip re-renders immediately (set_transform signals
+// the same teardown — the explicit call is idempotent and keeps the bar's
+// contract visible at the call site).
+// ---------------------------------------------------------------------------
+
+transform_rotate :: proc(c: ^AppState, dir: int) {
+	t := transform_for(scrub.clip_path)
+	t.rotate90 += dir // set_transform normalizes mod 4 (CW quarter turns)
+	set_transform(scrub.clip_path, t)
+	invalidate_scrub_textures()
+}
+
+toggle_mirror :: proc(c: ^AppState) {
+	t := transform_for(scrub.clip_path)
+	t.mirror = !t.mirror
+	set_transform(scrub.clip_path, t)
+	invalidate_scrub_textures()
+}
+
+toggle_flip :: proc(c: ^AppState) {
+	t := transform_for(scrub.clip_path)
+	t.flip = !t.flip
+	set_transform(scrub.clip_path, t)
+	invalidate_scrub_textures()
+}
+
+// ---------------------------------------------------------------------------
 // Pointer pass — tap strip_frame to jump, drag to scroll the strip, click
 // Save / the output field. Touch arrives as mouse events through
 // raylib/GLFW: tap = click, drag = drag-scroll — one code path (gallery
@@ -405,6 +487,19 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
 			if cmd.id == clay.ID("save_button").id && point_in_box(mouse, box) {
 				scrub_save_current(c)
+			}
+			// Transform bar (03-05 Task 1) — same id + point_in_box pattern.
+			if cmd.id == clay.ID("xform_rot_ccw").id && point_in_box(mouse, box) {
+				transform_rotate(c, -1) // CCW = rotate90 -= 1 (mod 4), persist + invalidate
+			}
+			if cmd.id == clay.ID("xform_rot_cw").id && point_in_box(mouse, box) {
+				transform_rotate(c, +1)
+			}
+			if cmd.id == clay.ID("xform_mirror").id && point_in_box(mouse, box) {
+				toggle_mirror(c)
+			}
+			if cmd.id == clay.ID("xform_flip").id && point_in_box(mouse, box) {
+				toggle_flip(c)
 			}
 		}
 	}
