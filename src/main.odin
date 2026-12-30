@@ -38,6 +38,7 @@ main :: proc() {
 	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
 
 	rl.InitWindow(1280, 800, "snappEdd")
+	app_font = load_app_font()
 	rl.SetWindowMinSize(640, 400)
 	rl.SetTargetFPS(60)
 	defer rl.CloseWindow()

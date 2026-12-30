@@ -17,6 +17,8 @@ vendor/clay — Clay UI (upstream: https://github.com/nicbarker/clay)
     added to clay.odin) plus prebuilt static libraries for the desktop
     targets (linux/macos/windows/wasm); compiled into the app.
 
+vendor/fonts/JetBrainsMono-Regular.ttf — JetBrains Mono, SIL Open Font License 1.1; from nixpkgs nerd-fonts.jetbrains-mono
+
 vendor/stb — stb_image / stb_image_write
     Author: Sean T. Barrett / nothings/stb
     License: public domain / MIT dual (public-domain election for this

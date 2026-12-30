@@ -51,6 +51,25 @@ detect_ui_scale :: proc() -> f32 {
 // App state is owned here; the gallery view (ui_gallery.odin) reads/mutates it.
 state: AppState
 
+// app_font — the ONE font for the whole app (VFX-02). Load order:
+//   1. $SNAPPEDD_FONT if set and loadable (override for testing)
+//   2. vendor/fonts/JetBrainsMono-Regular.ttf (vendored, the shipped path)
+//   3. rl.GetFontDefault() + stderr warning (degraded, logged)
+app_font: rl.Font
+
+load_app_font :: proc() -> rl.Font {
+	// libc.getenv (not core:os.get_env): this Odin build exposes no os.getenv,
+	// and libc.getenv is already the env idiom in this file (SNAPPEDD_UI_SCALE).
+	if ep := libc.getenv("SNAPPEDD_FONT"); ep != nil {
+		p := string(ep)
+		if f := rl.LoadFont(ep); f.texture.id != 0 { return f }
+		fmt.eprintf("snappEdd: SNAPPEDD_FONT=%s failed to load — falling back\n", p)
+	}
+	if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
+	fmt.eprintln("snappEdd: vendored JetBrains Mono missing — GetFontDefault fallback (text will render soft)")
+	return rl.GetFontDefault()
+}
+
 // ---------------------------------------------------------------------------
 // Clay bootstrapping
 // ---------------------------------------------------------------------------
