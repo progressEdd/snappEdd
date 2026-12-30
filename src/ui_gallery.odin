@@ -42,11 +42,16 @@ COLOR_ERROR       :: rl.Color{224, 108, 108, 255} // prompt-screen errors
 
 BREADCRUMB_H :: 40      // top path bar
 BOTTOM_BAR_H :: 34      // status + slider bar
+DATE_HEADER_H :: 30     // date header row height (ui-scaled at emit, like the bar heights)
 GRID_PAD     :: 10      // grid outer padding
 TILE_GAP     :: 8       // gap between tiles in a row
 TILE_ASPECT  :: 1.5     // 3:2 tiles — camera stills and GF9 clips both
 CAPTION_FONT :: 14      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px)
-CAPTION_H    :: 28      // caption block height (lineHeight 20 + gap 2 + pad 6)
+CAPTION_H    :: 26      // caption block height (child gap 2 + lineHeight 20 + pad 4)
+                        // — must equal the emitted thumb_tile block exactly;
+                        // row_h (scroll math, spacers, content height) is
+                        // tile_h + ui(CAPTION_H). Was 28 ("pad 6") until 03-07
+                        // Task 2 measured the emit at 26, drifting 2 px/row.
 ZOOM_MIN     :: 96      // slider range (plan: 96–384 px tile width)
 ZOOM_MAX     :: 384
 ZOOM_DEFAULT :: 160
@@ -121,6 +126,51 @@ clay_color :: proc(col: rl.Color) -> clay.Color {
 // Grid geometry + scrolling
 // ---------------------------------------------------------------------------
 
+// Date header rows (plan 03-07 Task 2): entries sort date-then-name, so a
+// date group can start mid-grid; row r gets a header row above it iff its
+// first entry's date differs from the previous row's first entry's date
+// (always for row 0). Headers insert spacers between groups, so the row→y
+// mapping is no longer row*row_h — every consumer (grid_row_top, content
+// height, scroll clamp, scroll-into-view, emit-window spacers) adds the
+// prefix count of header rows.
+
+// date_header_at — does row r (entries start at r*cols) carry a date header?
+date_header_at :: proc(c: ^AppState, r: int, cols: int) -> bool {
+	if r == 0 { return true }
+	return c.entries[r*cols].date != c.entries[(r - 1)*cols].date
+}
+
+// headers_before — prefix count: date header rows above row r. Rows are few
+// (the emit window, not the full grid), so a direct scan beats a cached
+// prefix array that would need invalidating on every zoom/folder change.
+headers_before :: proc(c: ^AppState, r: int, cols: int) -> int {
+	n := 0
+	for rr := 0; rr < r; rr += 1 {
+		if date_header_at(c, rr, cols) { n += 1 }
+	}
+	return n
+}
+
+// count_date_headers — total header rows across the whole grid (content
+// height + bottom-spacer math).
+count_date_headers :: proc(c: ^AppState, cols: int, total_rows: int) -> int {
+	n := 0
+	for r := 0; r < total_rows; r += 1 {
+		if date_header_at(c, r, cols) { n += 1 }
+	}
+	return n
+}
+
+// grid_row_top — content-space y of row r's top edge (thumb_grid border-box
+// coordinates, the space grid_scroll_y lives in): row stride plus every date
+// header above it — headers_before(r+1) counts row r's OWN header too, which
+// sits above the row (the prefix-count update the row→y mapping needs once
+// headers insert spacers between groups).
+grid_row_top :: proc(c: ^AppState, r: int) -> f32 {
+	cols, _, row_h, _, _, _ := grid_metrics(c)
+	return ui(f32(GRID_PAD)) + f32(r)*row_h + f32(headers_before(c, r + 1, cols))*ui(f32(DATE_HEADER_H))
+}
+
 // grid_metrics resolves the whole grid layout from the current zoom + window
 // size: columns, total rows, row height, tile height, content height, and
 // the scroll viewport's size.
@@ -137,7 +187,10 @@ grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, t
 	} else {
 		total_rows = 0
 	}
-	content_h = ui(f32(GRID_PAD)) + f32(total_rows) * row_h
+	// Content height carries the date-header spacers too (plan 03-07 Task 2)
+	// — scroll clamp and the emitted tree's natural height both read this.
+	content_h = ui(f32(GRID_PAD)) + f32(total_rows)*row_h +
+		f32(count_date_headers(c, cols, total_rows))*ui(f32(DATE_HEADER_H))
 	return
 }
 
@@ -161,13 +214,14 @@ clamp_scroll_y :: proc(c: ^AppState, y: f32) -> f32 {
 }
 
 // scroll_selection_into_view pages the grid so the selected tile is visible
-// (keyboard navigation — arrows/Home/End land here).
+// (keyboard navigation — arrows/Home/End land here). grid_row_top carries the
+// header spacers, so the tile lands below its date header (plan 03-07 Task 2).
 scroll_selection_into_view :: proc(c: ^AppState) {
 	cols_n := grid_columns(c)
 	if cols_n <= 0 { return }
 	_, _, row_h, _, _, viewport_h := grid_metrics(c)
 	row := c.selected_index / cols_n
-	tile_top := ui(f32(GRID_PAD)) + f32(row)*row_h
+	tile_top := grid_row_top(c, row)
 	tile_bot := tile_top + row_h
 	scroll_y := c.grid_scroll_y
 	if tile_top < scroll_y { scroll_y = tile_top }
@@ -196,13 +250,28 @@ build_gallery :: proc(c: ^AppState) {
 	// Zoom changes can shrink the content below the current scroll — clamp.
 	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y)
 
+	hdr_h := ui(f32(DATE_HEADER_H))
+	viewport_w := f32(rl.GetScreenWidth()) - 2*ui(f32(GRID_PAD))
+
 	// --- virtualization window: visible rows ± one screen of margin ---
+	// Date headers break the linear row→y mapping, so walk the rows once and
+	// pick the exact rows intersecting the viewport window (rows are few —
+	// the emit window, not the full grid).
 	first_row, last_row := 0, total_rows - 1
 	if total_rows > 0 && row_h > 0 {
 		scroll_y := c.grid_scroll_y
 		margin_rows := max(1, int(viewport_h/row_h))
-		first_vis := max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
-		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
+		first_vis, last_vis := -1, 0
+		y := ui(f32(GRID_PAD)) // child-space row top; each row's own header sits above it
+		for r := 0; r < total_rows; r += 1 {
+			if date_header_at(c, r, cols) { y += hdr_h }
+			row_top := y
+			row_bot := y + row_h
+			y = row_bot
+			if first_vis < 0 && row_bot > scroll_y { first_vis = r }
+			if row_top < scroll_y + viewport_h { last_vis = r }
+		}
+		if first_vis < 0 { first_vis = 0 }
 		// Emit margin shrinks toward 1 row when the emit window would
 		// outgrow the thumb cache — a window bigger than the cache cannot
 		// be retained, so emit less rather than thrash (VFX-03).
@@ -294,14 +363,34 @@ build_gallery :: proc(c: ^AppState) {
 				},
 			}) {
 				// Hidden rows above the window — fixed-height spacer keeps
-				// scroll geometry exact.
+				// scroll geometry exact (date-header spacers included).
 				if first_row > 0 {
+					top_hidden := f32(first_row)*row_h + f32(headers_before(c, first_row, cols))*hdr_h
 					if clay.UI(clay.ID("grid_spacer_top"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(f32(first_row)*row_h)}},
+						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(top_hidden)}},
 					}) {}
 				}
 				for r := first_row; r <= last_row; r += 1 {
 					in_row := min(cols, n - r*cols)
+					// Date header row (plan 03-07 Task 2): spans the grid
+					// width, styled like the existing Clay dark-theme bars
+					// (COLOR_BAR background family, COLOR_TEXT label).
+					if date_header_at(c, r, cols) {
+						if clay.UI(clay.ID("date_header", u32(r)))({
+							layout = {
+								sizing = {clay.SizingFixed(viewport_w), clay.SizingFixed(hdr_h)},
+								padding = {left = u16(ui(10))},
+								childAlignment = {x = .Left, y = .Center},
+							},
+							backgroundColor = clay_color(COLOR_BAR),
+						}) {
+							clay.TextDynamic(c.entries[r*cols].date, {
+								textColor = clay_color(COLOR_TEXT),
+								fontSize = u16(ui(15)),
+								wrapMode = .None,
+							})
+						}
+					}
 					if clay.UI(clay.ID("grid_row", u32(r)))({
 						layout = {
 							sizing = {clay.SizingFit(), clay.SizingFit()},
@@ -344,11 +433,13 @@ build_gallery :: proc(c: ^AppState) {
 						}
 					}
 				}
-				// Hidden rows below the window.
+				// Hidden rows below the window (date-header spacers included).
 				bottom_hidden := total_rows - 1 - last_row
 				if bottom_hidden > 0 {
+					bottom_hdrs := count_date_headers(c, cols, total_rows) - headers_before(c, last_row + 1, cols)
+					bottom_h := f32(bottom_hidden)*row_h + f32(bottom_hdrs)*hdr_h
 					if clay.UI(clay.ID("grid_spacer_bottom"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(f32(bottom_hidden)*row_h)}},
+						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(bottom_h)}},
 					}) {}
 				}
 			}
