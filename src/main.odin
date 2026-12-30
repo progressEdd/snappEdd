@@ -68,6 +68,10 @@ main :: proc() {
 	if last := load_prefs_last_folder(); last != "" {
 		state.prompt_path = last
 	}
+	// VFX-05 (03-04 Task 1): per-clip transform state loads once at startup,
+	// before the first folder scan — entries whose file went missing or whose
+	// size/mtime drifted are pruned here (src/transforms.odin).
+	transforms_load()
 	// Dev hook: explicit folder on the command line opens straight into the
 	// gallery (task verifies; the prompt remains the shipping path).
 	if len(os.args) > 1 {
