@@ -82,6 +82,7 @@ ScrubSession :: struct {
 	pan:         rl.Vector2, // pan offset in screen px (zoomed state)
 	fullres:     rl.Texture2D, // lazy full-res texture for the current frame (id 0 = none)
 	fullres_idx: int,      // clip frame index fullres belongs to (-1 = none)
+	pinch_prev_dist: f32,  // two-finger pinch: previous inter-point distance (0 = no gesture)
 }
 
 scrub: ScrubSession
@@ -274,7 +275,7 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
 	unload_fullres() // clip change frees the lazy full-res slot (03-06 Task 2)
-	pinch_prev_dist = 0
+	scrub.pinch_prev_dist = 0
 
 	strip := preview_for(&preview_cache, c.scrub_path, SCRUB_PREVIEW_W)
 	if strip == nil {
@@ -596,7 +597,6 @@ scrub_press_slot: int = -1
 scrub_press_pos:  rl.Vector2
 strip_dragging: bool = false
 drag_moved: bool = false
-pinch_prev_dist: f32 = 0 // two-finger pinch: previous inter-point distance (0 = no gesture)
 
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
 	if c.view != .Scrub { return }
@@ -679,13 +679,13 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if point_in_box(p0, preview_box) && point_in_box(p1, preview_box) {
 			pinch_active = true
 			dist := rl.Vector2Distance(p0, p1)
-			if pinch_prev_dist > 0 && dist > 0 {
-				scrub_set_zoom(scrub.zoom * dist/pinch_prev_dist)
+			if scrub.pinch_prev_dist > 0 && dist > 0 {
+				scrub_set_zoom(scrub.zoom * dist/scrub.pinch_prev_dist)
 			}
-			pinch_prev_dist = dist
+			scrub.pinch_prev_dist = dist
 		}
-	} else if pinch_prev_dist != 0 {
-		pinch_prev_dist = 0 // gesture ended — reset the tracker
+	} else if scrub.pinch_prev_dist != 0 {
+		scrub.pinch_prev_dist = 0 // gesture ended — reset the tracker
 	}
 
 	// Drag-pan while zoomed: a left-drag inside the preview area moves pan by
