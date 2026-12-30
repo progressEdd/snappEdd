@@ -208,7 +208,7 @@ build_gallery :: proc(c: ^AppState) {
 		// be retained, so emit less rather than thrash (VFX-03, 03-03 Task 2).
 		for margin_rows > 1 {
 			emitted := (last_vis - first_vis + 1 + 2 * margin_rows) * cols
-			if emitted <= THUMB_CACHE_CAP { break }
+			if emitted <= thumb_cache_cap() { break }
 			margin_rows -= 1
 		}
 		first_row = max(0, first_vis - margin_rows)
