@@ -124,13 +124,21 @@ sort_entries_by_name :: proc(entries: []Entry) {
 // Thumbnails (01-04 Task 2)
 // ---------------------------------------------------------------------------
 
-// THUMB_W is the tile thumbnail width in px. Zoom scales the *tile* (Clay
-// element + drawn rect), never the decode — one 192 px decode serves every
-// zoom level.
-THUMB_W :: 192
+// thumb_decode_w — decode width in px = max tile draw width, so no tile ever
+// GPU-upscales past 1:1 at ZOOM_MAX. ui_scale is session-constant (detected
+// before Clay boots, src/main.odin), so the width never changes mid-session
+// and the path-only cache key stays safe.
+thumb_decode_w :: proc() -> int { return int(ui(f32(ZOOM_MAX))) } // ≈ 384 at scale 1
 
-// THUMB_CACHE_CAP bounds decoded-thumb memory: 256 × 192 × 128 × 4 B ≈ 25 MB.
-THUMB_CACHE_CAP :: 256
+// thumb_cache_cap — budget-based cache cap. ~192 MiB of RGBA32 textures at
+// 3:2 aspect: cap = budget / (W × 2W/3 × 4), clamped to [32, 512].
+thumb_cache_cap :: proc() -> int {
+	w := thumb_decode_w()
+	budget := 192 * 1024 * 1024
+	per_tex := w * (w * 2 / 3) * 4
+	n := budget / per_tex
+	return max(32, min(512, n))
+}
 
 View :: enum { FolderPrompt, Gallery, Scrub }
 
@@ -216,8 +224,8 @@ decode_thumb :: proc(e: Entry) -> (rl.Texture2D, bool) {
 	return tex, tex.id != 0
 }
 
-// decode_thumb_rgba — decode + box-downscale to THUMB_W, NO texture upload:
-// the thumb worker's entry point (runs off the main thread; 02-03).
+// decode_thumb_rgba — decode + box-downscale to thumb_decode_w(), NO texture
+// upload: the thumb worker's entry point (runs off the main thread; 02-03).
 //
 // Threading notes (02-03 Task 2 pitfalls, honored here):
 //   - Allocations go through the ambient context — the worker loop runs
@@ -242,7 +250,7 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		mem.copy(rawptr(&buf[0]), data, n)
 		stbi_image_free(data)
 		defer delete(buf)
-		out, tw, th := scale_box(buf, iw, ih, 4, THUMB_W)
+		out, tw, th := scale_box(buf, iw, ih, 4, i32(thumb_decode_w()))
 		return out, tw, th, true
 	case .MP4:
 		// First frame at native res (01-02 decode module), then downscale.
@@ -250,7 +258,7 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		frame, err := decode_frame_full(e.path, 0)
 		if err != "" { return nil, 0, 0, false }
 		defer delete(frame.rgb)
-		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, THUMB_W)
+		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, i32(thumb_decode_w()))
 		return out, tw, th, true
 	case .Other:
 		return nil, 0, 0, false
@@ -319,7 +327,9 @@ upload_rgba_texture :: proc(rgba: []u8, w, h: i32) -> rl.Texture2D {
 // the render thread; the main thread only uploads finished RGBA buffers.
 // ---------------------------------------------------------------------------
 
-THUMB_WORKER_CAP :: 128 // bounded queue: one screen+margin of tiles, never more
+THUMB_WORKER_CAP :: 16 // in-flight RGBA buffers are NOT counted in the texture
+                       // budget — at W=384 each is ~384 KiB; 16 keeps the
+                       // transient backlog bounded (research set E risk)
 
 ThumbRequest :: struct { path: string, kind: MediaKind, } // path aliases c.entries (session-stable)
 ThumbResult  :: struct { path: string, ok: bool, rgba: []u8, w, h: i32, }
@@ -399,8 +409,8 @@ thumb_pending: map[string]bool
 
 // thumb_worker_request enqueues a cache miss for the worker: skipped when the
 // path is already cached, negatively cached, already pending, or when the
-// bounded queue is at THUMB_WORKER_CAP (one screen+margin of tiles — drops
-// are fine, the next frame re-requests what is still visible).
+// bounded queue is at THUMB_WORKER_CAP (drops are fine — the next frame
+// re-requests what is still visible).
 thumb_worker_request :: proc(c: ^AppState, e: Entry) {
 	if _, ok := c.thumbs[e.path]; ok { return } // cached
 	if c.thumb_bad != nil && e.path in c.thumb_bad { return } // negatively cached
@@ -478,7 +488,7 @@ thumb_pending_clear :: proc(path: string) {
 	thumb_pending = fresh
 }
 
-// evict_thumbs_beyond_cap — min-hit-count eviction past THUMB_CACHE_CAP: the
+// evict_thumbs_beyond_cap — min-hit-count eviction past thumb_cache_cap(): the
 // texture with the lowest hit count is unloaded and dropped (tie-break:
 // first inserted — thumb_seq). A texture still being displayed is hit every
 // frame through thumb_for, so it never sorts to the bottom. On top of that,
@@ -490,7 +500,7 @@ thumb_pending_clear :: proc(path: string) {
 // single-key delete, so each map is rebuilt without the evicted key —
 // eviction is rare and the maps are bounded by the cap.)
 evict_thumbs_beyond_cap :: proc(c: ^AppState) {
-	for len(c.thumbs) > THUMB_CACHE_CAP {
+	for len(c.thumbs) > thumb_cache_cap() {
 		best := ""
 		best_hits, best_seq := 0, 0
 		found := false
@@ -503,19 +513,19 @@ evict_thumbs_beyond_cap :: proc(c: ^AppState) {
 		}
 		if !found { break } // every candidate is emit-stamped — stop at the cap, keep live tiles
 		if t, ok := c.thumbs[best]; ok { rl.UnloadTexture(t) }
-		fresh := make(map[string]rl.Texture2D, THUMB_CACHE_CAP)
+		fresh := make(map[string]rl.Texture2D, thumb_cache_cap())
 		for k, v in c.thumbs {
 			if k != best { fresh[k] = v }
 		}
 		delete(c.thumbs)
 		c.thumbs = fresh
-		fh := make(map[string]int, THUMB_CACHE_CAP)
+		fh := make(map[string]int, thumb_cache_cap())
 		for k, v in c.thumb_hits {
 			if k != best { fh[k] = v }
 		}
 		delete(c.thumb_hits)
 		c.thumb_hits = fh
-		fs := make(map[string]int, THUMB_CACHE_CAP)
+		fs := make(map[string]int, thumb_cache_cap())
 		for k, v in c.thumb_seq {
 			if k != best { fs[k] = v }
 		}
