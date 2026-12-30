@@ -308,9 +308,29 @@ handle_scrub_input :: proc(c: ^AppState) {
 	if rl.IsKeyPressed(.RIGHT) { scrub_set_current(scrub.current_unique + 1) }
 	if rl.IsKeyPressed(.HOME) { scrub_set_current(0) }
 	if rl.IsKeyPressed(.END) { scrub_set_current(len(scrub.uniques) - 1) }
+	// --- transform + navigation key map (VFX-05, CONTEXT decision 12) ---
+	// ONE GetCharPressed drain serves both this map and the save `s` — raylib
+	// pops the char queue per call, so two consecutive loops would starve the
+	// second one (the plan's separate transform loop merged here for that
+	// reason; every key contract is unchanged).
 	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
-		if rune(ch) == 's' || rune(ch) == 'S' { scrub_save_current(c) }
+		switch rune(ch) {
+		case ',':
+			transform_rotate(c, -1) // rotate CCW, persists via set_transform
+		case '.':
+			transform_rotate(c, +1) // rotate CW
+		case 'm', 'M':
+			toggle_mirror(c)
+		case 'n', 'N':
+			toggle_flip(c)
+		case 's', 'S':
+			scrub_save_current(c) // existing save key (plan 01-05 Task 2)
+		}
 	}
+	if rl.IsKeyPressed(.J) { scrub_set_current(scrub.current_unique - 1) } // prev frame
+	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
+	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
+	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
 	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
 		c.view = .Gallery
 	}
@@ -327,6 +347,39 @@ consume_open_request :: proc(c: ^AppState) {
 		c.scrub_path = c.open_request
 		c.open_request = ""
 		c.view = .Scrub
+	}
+}
+
+// scrub_jump_clip (03-05 Task 2): move the open clip by `delta` MP4s through
+// c.entries (the folder scan, name-sorted), clamped at the ends — never wraps
+// past the first/last clip. The destination rides the existing open path:
+// open_request → consume_open_request (main loop, end of frame) sets
+// scrub_path; the next build_scrub re-initializes the session for the new
+// clip (ensure_scrub_clip keys on the path change).
+scrub_jump_clip :: proc(c: ^AppState, delta: int) {
+	// MP4-only walk over the folder's entries, in scan order.
+	mp4s: [dynamic]int
+	for e, idx in c.entries {
+		if e.kind == .MP4 { append(&mp4s, idx) }
+	}
+	defer delete(mp4s)
+	if len(mp4s) == 0 { return }
+
+	// Position of the current clip in that list (a miss — clip not from this
+	// scan — is a no-op).
+	pos := -1
+	for entry_idx, p in mp4s {
+		if c.entries[entry_idx].path == c.scrub_path { pos = p; break }
+	}
+	if pos < 0 { return }
+
+	pos += delta
+	if pos < 0 { pos = 0 }                  // clamp at the ends — no wrap
+	if pos >= len(mp4s) { pos = len(mp4s) - 1 }
+
+	target := c.entries[mp4s[pos]].path
+	if target != c.scrub_path {
+		c.open_request = target // consume_open_request applies it end-of-frame
 	}
 }
 
