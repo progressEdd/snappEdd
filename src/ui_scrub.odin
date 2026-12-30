@@ -110,6 +110,39 @@ unload_scrub_textures :: proc() {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Transform helpers (03-05 Task 1) — the scrub keymap and the transform bar
+// converge here. Each reads transform_for(scrub.clip_path), applies the step,
+// persists via set_transform (writes ~/.local/state/snappEdd/transforms.tsv,
+// which also unloads scrub.textures), then invalidates the strip textures so
+// the filmstrip re-renders immediately from the transformed pixels.
+// ---------------------------------------------------------------------------
+
+// transform_rotate — step the clip's clockwise quarter turns by dir (+1 CW,
+// -1 CCW), mod 4, and persist.
+transform_rotate :: proc(c: ^AppState, dir: int) {
+	t := transform_for(scrub.clip_path)
+	t.rotate90 = ((t.rotate90 + dir) % 4 + 4) % 4
+	set_transform(scrub.clip_path, t)
+	unload_scrub_textures() // strip rebuilds transformed (set_transform also does this)
+}
+
+// toggle_mirror — flip the clip's horizontal-mirror flag and persist.
+toggle_mirror :: proc(c: ^AppState) {
+	t := transform_for(scrub.clip_path)
+	t.mirror = !t.mirror
+	set_transform(scrub.clip_path, t)
+	unload_scrub_textures()
+}
+
+// toggle_flip — flip the clip's vertical-flip flag and persist.
+toggle_flip :: proc(c: ^AppState) {
+	t := transform_for(scrub.clip_path)
+	t.flip = !t.flip
+	set_transform(scrub.clip_path, t)
+	unload_scrub_textures()
+}
+
 // ensure_scrub_clip (re)initializes the session when the open clip changed:
 // preview_for(clip, 720) via the app cache, then unique_frame_indices +
 // level_badges computed ONCE per clip. The strip is cache-owned — it stays
@@ -286,6 +319,60 @@ build_scrub :: proc(c: ^AppState) {
 			custom = {customData = rawptr(&scrub_preview_payload)},
 		}) {}
 
+		// --- xform_bar: always-visible transform controls (VFX-05, 03-05
+		// Task 1) — rotate-left / rotate-right / mirror / flip between preview
+		// and filmstrip. Same bar vocabulary as the top bar (STATUS_H-scale
+		// chrome, COLOR_BAR row, Clay dark-theme colors). Mirror/flip carry the
+		// accent background while active; rotate buttons are stateless (they
+		// step). Hit-tested by id in scrub_pointer_pass.
+		tcur := transform_for(scrub.clip_path)
+		// Active-state colors (mirror/flip accent while set; the save button's
+		// accent/dark-text pairing inverted for the inactive tile look).
+		mir_bg, mir_fg := COLOR_TILE_BG, COLOR_TEXT
+		if tcur.mirror { mir_bg, mir_fg = COLOR_ACCENT, COLOR_BACKGROUND }
+		flip_bg, flip_fg := COLOR_TILE_BG, COLOR_TEXT
+		if tcur.flip { flip_bg, flip_fg = COLOR_ACCENT, COLOR_BACKGROUND }
+		if clay.UI(clay.ID("xform_bar"))({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(STATUS_H)))},
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
+				childAlignment = {x = .Left, y = .Center},
+				childGap = u16(ui(8)),
+			},
+			backgroundColor = clay_color(COLOR_BAR),
+		}) {
+			if clay.UI(clay.ID("xform_rot_ccw"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(10)), right = u16(ui(10)), top = u16(ui(4)), bottom = u16(ui(4))}},
+				backgroundColor = clay_color(COLOR_TILE_BG),
+			}) {
+				clay.TextStatic("−90°", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13)), wrapMode = .None})
+			}
+			if clay.UI(clay.ID("xform_rot_cw"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(10)), right = u16(ui(10)), top = u16(ui(4)), bottom = u16(ui(4))}},
+				backgroundColor = clay_color(COLOR_TILE_BG),
+			}) {
+				clay.TextStatic("+90°", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13)), wrapMode = .None})
+			}
+			if clay.UI(clay.ID("xform_mirror"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(10)), right = u16(ui(10)), top = u16(ui(4)), bottom = u16(ui(4))}},
+				backgroundColor = clay_color(mir_bg),
+			}) {
+				clay.TextStatic("MIRROR", {
+					textColor = clay_color(mir_fg),
+					fontSize = u16(ui(13)), wrapMode = .None,
+				})
+			}
+			if clay.UI(clay.ID("xform_flip"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(10)), right = u16(ui(10)), top = u16(ui(4)), bottom = u16(ui(4))}},
+				backgroundColor = clay_color(flip_bg),
+			}) {
+				clay.TextStatic("FLIP", {
+					textColor = clay_color(flip_fg),
+					fontSize = u16(ui(13)), wrapMode = .None,
+				})
+			}
+		}
+
 		// --- filmstrip_scroll: horizontal, app-owned scroll offset ---
 		if clay.UI(clay.ID("filmstrip_scroll"))({
 			layout = {
@@ -412,6 +499,21 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
 			if cmd.id == clay.ID("save_button").id && point_in_box(mouse, box) {
 				scrub_save_current(c)
+			}
+			// Transform bar (03-05 Task 1) — same id hit-test pattern as the
+			// save button. Each helper persists via set_transform and invalidates
+			// scrub.textures so the strip re-renders immediately.
+			if cmd.id == clay.ID("xform_rot_ccw").id && point_in_box(mouse, box) {
+				transform_rotate(c, -1) // CCW = rotate90 -= 1 (mod 4), persist + invalidate
+			}
+			if cmd.id == clay.ID("xform_rot_cw").id && point_in_box(mouse, box) {
+				transform_rotate(c, +1)
+			}
+			if cmd.id == clay.ID("xform_mirror").id && point_in_box(mouse, box) {
+				toggle_mirror(c)
+			}
+			if cmd.id == clay.ID("xform_flip").id && point_in_box(mouse, box) {
+				toggle_flip(c)
 			}
 		}
 	}
