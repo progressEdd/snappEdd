@@ -546,7 +546,7 @@ draw_scrub_output_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	border := COLOR_BORDER_JPG
 	if scrub.output_focus { border = COLOR_ACCENT }
 	rl.DrawRectangleLinesEx(box, 1, border)
-	font := rl.GetFontDefault()
+	font := app_font
 	path := scrub.output_field
 	if len(path) > 2000 { path = path[:2000] }
 	path_c, _ := strings.clone_to_cstring(path)

@@ -104,11 +104,11 @@ copy_to_cstring :: proc "contextless" (text: clay.StringSlice, buffer: []c.char)
 	buffer[count] = 0
 }
 
-// Text measurement for Clay, backed by raylib's default font.
+// Text measurement for Clay, backed by app_font (same font draw_clay_commands draws with).
 measure_text :: proc "c" (text: clay.StringSlice, config: ^clay.TextElementConfig, user_data: rawptr) -> clay.Dimensions {
 	buffer: [4096]c.char
 	copy_to_cstring(text, buffer[:])
-	size := rl.MeasureTextEx(rl.GetFontDefault(), cstring(&buffer[0]), f32(config.fontSize), f32(config.letterSpacing))
+	size := rl.MeasureTextEx(app_font, cstring(&buffer[0]), f32(config.fontSize), f32(config.letterSpacing))
 	return {width = size.x, height = size.y}
 }
 
@@ -150,7 +150,7 @@ clay_to_rl_color :: proc(color: clay.Color) -> rl.Color {
 // thumbnails, filmstrip borders, selection outlines, and the slider knob so
 // scissor state and payload travel together in one walk.
 draw_clay_commands :: proc(st: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
-	font := rl.GetFontDefault()
+	font := app_font
 	for i := i32(0); i < commands.length; i += 1 {
 		command := commands.internalArray[i]
 		bounds := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
