@@ -159,6 +159,7 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.badges = nil
 	scrub.tilts = nil
 	delete(strip_tilt_labels) // labels live exactly as long as the clip
+	strip_tilt_labels = nil    // this Odin build's delete leaves the header dangling — nil it (03-05: the clip-change path double-freed here once h/l made clip changes reachable in-session)
 	scrub.current_unique = 0
 	scrub.strip_scroll_x = 0
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
@@ -188,6 +189,7 @@ strip_tilt_labels: [dynamic]string
 
 rebuild_tilt_labels :: proc() {
 	delete(strip_tilt_labels)
+	strip_tilt_labels = nil // delete does not nil the header here — nil before re-make (03-05 double-free fix)
 	n := len(scrub.uniques)
 	strip_tilt_labels = make([dynamic]string, 0, n)
 	for slot := 0; slot < n; slot += 1 {
