@@ -57,24 +57,82 @@ hash_dist :: proc(a, b: u64) -> int {
 	return n
 }
 
-// unique_frame_indices returns the indices of the first frame of each run of
-// near-identical frames: frame i joins the current run when its dHash is
-// within DEDUPE_MAX_HAMMING of the run's first frame's dHash, else it starts
-// a new run (run-head comparison lets slow pans drift past the threshold and
-// register new uniques instead of collapsing the whole clip).
-unique_frame_indices :: proc(frames: []Frame) -> []int {
-	if len(frames) == 0 { return nil }
-	hashes := make([]u64, len(frames))
-	defer delete(hashes)
-	for i := 0; i < len(frames); i += 1 {
-		hashes[i] = dhash(frames[i])
+// ---------------------------------------------------------------------------
+// Novelty dedupe (VFX-01) — dHash's 8×8 gradient grid cannot separate
+// consecutive frames of a 1 s handheld clip (P1040791: max Hamming 5 from
+// frame 0, one run at threshold 6 — research set A). The novelty floor works
+// on actual pixels: mean absolute luma delta over a 96×64 grid.
+// ---------------------------------------------------------------------------
+
+NOVELTY_GW :: 96
+NOVELTY_GH :: 64
+
+// Mean abs luma delta (0–255) between a run head's grid and a candidate's
+// grid that counts as "new motion". Tunable in [0.5, 5.0] — raise to merge
+// more, lower to split more. 2.0 keeps P1040791's real handheld motion
+// (mean |ΔR| ≈ 13/255 at full res, research set A finding 3) while still
+// collapsing byte-identical frames to a single unique.
+NOVELTY_MIN_MEAN_DELTA :: 2.0
+
+// luma_grid — box-downsample f to NOVELTY_GW×NOVELTY_GH luminance
+// (Rec. 601 weights, same downsample shape as gray_downsample).
+luma_grid :: proc(f: Frame, dst: []f32) {
+	assert(len(dst) == NOVELTY_GW * NOVELTY_GH)
+	if f.width <= 0 || f.height <= 0 { return }
+	sw, sh := int(f.width), int(f.height)
+	for y := 0; y < NOVELTY_GH; y += 1 {
+		y0 := y * sh / NOVELTY_GH
+		y1 := (y + 1) * sh / NOVELTY_GH
+		if y1 <= y0 { y1 = y0 + 1 }
+		for x := 0; x < NOVELTY_GW; x += 1 {
+			x0 := x * sw / NOVELTY_GW
+			x1 := (x + 1) * sw / NOVELTY_GW
+			if x1 <= x0 { x1 = x0 + 1 }
+			acc: f64 = 0
+			count: i64 = 0
+			for sy := y0; sy < y1 && sy < sh; sy += 1 {
+				row_base := sy * sw * 3
+				for sx := x0; sx < x1 && sx < sw; sx += 1 {
+					base := row_base + sx*3
+					acc += f64(f.rgb[base])*0.299 + f64(f.rgb[base+1])*0.587 + f64(f.rgb[base+2])*0.114
+					count += 1
+				}
+			}
+			if count == 0 { count = 1 }
+			dst[y*NOVELTY_GW+x] = f32(acc / f64(count))
+		}
 	}
-	uniq := make([dynamic]int, 0, len(frames))
-	append(&uniq, 0) // frame 0 always starts the first run
+}
+
+// mean_abs_delta — mean |a[i] − b[i]| over two equal-length luma grids.
+mean_abs_delta :: proc(a, b: []f32) -> f32 {
+	sum := f64(0)
+	for i in 0..<len(a) { sum += f64(math.abs(a[i] - b[i])) }
+	return f32(sum / f64(len(a)))
+}
+
+// unique_frame_indices returns the indices of the first frame of each run of
+// novelty: a frame starts a new run when its precomputed luma grid differs
+// from the run head's grid by ≥ NOVELTY_MIN_MEAN_DELTA. Grids are computed
+// once per frame (precompute), never inside the run walk.
+unique_frame_indices :: proc(frames: []Frame) -> []int {
+	uniq := make([dynamic]int, 0, max(len(frames), 1))
+	if len(frames) == 0 { return nil }
+	grids := make([][]f32, len(frames))
+	for i := 0; i < len(frames); i += 1 {
+		grids[i] = make([]f32, NOVELTY_GW * NOVELTY_GH)
+		luma_grid(frames[i], grids[i])
+	}
+	defer {
+		for g in grids { delete(g) }
+		delete(grids)
+	}
+	append(&uniq, 0)
+	head := 0
 	for i := 1; i < len(frames); i += 1 {
-		head := uniq[len(uniq)-1]
-		if hash_dist(hashes[i], hashes[head]) > DEDUPE_MAX_HAMMING {
+		if mean_abs_delta(grids[head], grids[i]) >= NOVELTY_MIN_MEAN_DELTA {
 			append(&uniq, i)
+			head = i
 		}
 	}
 	return uniq[:]
