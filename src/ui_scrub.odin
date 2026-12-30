@@ -15,6 +15,7 @@ package app
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import rl "vendor:raylib"
@@ -69,6 +70,7 @@ ScrubSession :: struct {
 	strip:       []Frame, // preview strip — borrowed from the PreviewCache
 	uniques:     []int,       // unique frame indices into strip
 	badges:      map[int]bool, // clip frame index → badged (level frames)
+	tilts:       map[int]f32, // clip frame index → horizon tilt (degrees)
 	textures:    map[int]rl.Texture2D, // unique slot → uploaded thumb
 	current_unique: int,      // index into uniques
 	strip_scroll_x: f32,      // app-owned filmstrip scroll (px from content left)
@@ -115,6 +117,8 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.initialized = true
 	scrub.uniques = nil
 	scrub.badges = nil
+	scrub.tilts = nil
+	delete(strip_tilt_labels) // labels live exactly as long as the clip
 	scrub.current_unique = 0
 	scrub.strip_scroll_x = 0
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
@@ -131,6 +135,33 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.strip = strip
 	scrub.uniques = unique_frame_indices(strip)
 	scrub.badges = level_badges(strip, scrub.uniques)
+	scrub.tilts = frame_tilts(strip, scrub.uniques)
+	rebuild_tilt_labels() // clip changed → labels rebuilt here, never per frame
+}
+
+// strip_tilt_labels — per-unique-slot tilt labels for the badge row
+// ("−14°" / "+3°" / "—" for the 99 sentinel), indexed by slot. Rebuilt
+// exactly when the clip changes (ensure_scrub_clip), never per frame: Clay's
+// measure cache holds string pointers, so a fresh fmt.aprintf every frame
+// would dangle (the same dangling-pointer discipline as the status text).
+strip_tilt_labels: [dynamic]string
+
+rebuild_tilt_labels :: proc() {
+	delete(strip_tilt_labels)
+	n := len(scrub.uniques)
+	strip_tilt_labels = make([dynamic]string, 0, n)
+	for slot := 0; slot < n; slot += 1 {
+		tilt := f32(NO_HORIZON_TILT)
+		if t, ok := scrub.tilts[scrub.uniques[slot]]; ok { tilt = t }
+		if tilt == NO_HORIZON_TILT {
+			append(&strip_tilt_labels, "—")
+			continue
+		}
+		mag := int(math.round(f64(math.abs(tilt))))
+		sign := "+"
+		if tilt < 0 { sign = "−" }
+		append(&strip_tilt_labels, fmt.aprintf("%s%d°", sign, mag))
+	}
 }
 
 // strip_texture uploads (once per unique slot) the RGBA texture for a
@@ -269,8 +300,10 @@ build_scrub :: proc(c: ^AppState) {
 						},
 						backgroundColor = clay_color(COLOR_TILE_BG),
 					}) {
-						// badge row — the accent dot sits top-right on badged
-						// tiles (SNAP-15); an empty row keeps tiles aligned.
+						// badge row — every kept frame carries its horizon
+						// tilt label (VFX-01): accent when level
+						// (|tilt| ≤ LEVEL_BADGE_TILT_DEG), dim otherwise.
+						// The fixed DOT_ROW_H row keeps tiles aligned.
 						if clay.UI(clay.ID_LOCAL("badge_row"))({
 							layout = {
 								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(ui(f32(DOT_ROW_H)))},
@@ -278,12 +311,13 @@ build_scrub :: proc(c: ^AppState) {
 								padding = {right = u16(ui(4))},
 							},
 						}) {
-							if badged {
-								if clay.UI(clay.ID_LOCAL("badge_dot"))({
-									layout = {sizing = {clay.SizingFixed(ui(8)), clay.SizingFixed(ui(8))}},
-									backgroundColor = clay_color(COLOR_ACCENT),
-								}) {}
-							}
+							tilt := f32(NO_HORIZON_TILT)
+							if t, ok := scrub.tilts[scrub.uniques[slot]]; ok { tilt = t }
+							badge_col := COLOR_TEXT_DIM
+							if math.abs(tilt) <= LEVEL_BADGE_TILT_DEG { badge_col = COLOR_ACCENT }
+							clay.TextDynamic(strip_tilt_labels[slot], {
+								textColor = clay_color(badge_col), fontSize = u16(ui(10)), wrapMode = .None,
+							})
 						}
 						if clay.UI(clay.ID_LOCAL("strip_thumb"))({
 							layout = {sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W - 4))), clay.SizingFixed(ui(f32(STRIP_TILE_H)))}},
