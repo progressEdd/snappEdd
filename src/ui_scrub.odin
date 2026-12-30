@@ -124,10 +124,12 @@ unload_scrub_textures :: proc() {
 
 scrub_set_zoom :: proc(z: f32) {
 	if z <= 1.0 {
-		// Zoom-out past fit snaps back to fit: zoom unwinds, pan resets.
+		// Zoom-out past fit snaps back to fit: zoom unwinds, pan resets, and
+		// the lazy full-res slot is freed (03-06 Task 2 — zoom exit).
 		if scrub.zoom > 1.0 {
 			scrub.zoom = 1.0
 			scrub.pan = rl.Vector2{0, 0}
+			unload_fullres()
 		}
 		return
 	}
@@ -158,6 +160,58 @@ clamp_pan_scrub :: proc(dw, dh: f32) {
 }
 
 // ---------------------------------------------------------------------------
+// Lazy full-res zoom texture (03-06 Task 2; research set E shape B) — ONE
+// full-res slot (~31.2 MiB) served lazily: decode the current clip frame at
+// native resolution on zoom-in, unload on clip change / zoom exit / transform
+// change. Interactive frame stepping stays on the 720 px strip; the decode
+// is from-clip-start with no seeking ("< 1 s" per decode_frame_full's
+// in-repo comment), which the lazy zoom path tolerates — it loads on zoom-in,
+// not per frame step.
+// ---------------------------------------------------------------------------
+
+// unload_fullres — free the full-res slot (id 0 = empty) and reset its
+// frame-index key. Idempotent; called on clip change, zoom exit, and
+// transform change (the same invalidation scrub.textures gets, 03-04).
+unload_fullres :: proc() {
+	if scrub.fullres.id != 0 { rl.UnloadTexture(scrub.fullres) }
+	scrub.fullres = rl.Texture2D{}
+	scrub.fullres_idx = -1
+}
+
+// ensure_fullres — decode the current clip frame at native resolution
+// (decode_frame_full, src/decode.odin:128), apply the clip transform
+// (transform_frame_rgb, 03-04), upload once. Returns the cached texture when
+// fullres_idx already matches the frame index; a stale slot is unloaded
+// before the new upload so repeated zoom/step cycles never grow the
+// texture-ID stream.
+ensure_fullres :: proc(c: ^AppState) -> Maybe(rl.Texture2D) {
+	if len(scrub.uniques) == 0 { return nil }
+	idx := scrub.uniques[scrub.current_unique]
+	if scrub.fullres.id != 0 && scrub.fullres_idx == idx { return scrub.fullres }
+	frame, derr := decode_frame_full(scrub.clip_path, cast(i32) idx)
+	if derr != "" { return nil } // lazy path degrades to the 720 px strip
+	defer delete(frame.rgb)
+	// RGB24 → RGBA32 (identity box pass — the same conversion strip_texture
+	// uses; upload_rgba_texture wants raylib's format).
+	rgba, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, frame.width)
+	// Clip transform (03-04/03-05): same fixed order as filmstrip + save, so
+	// the zoomed preview never disagrees with the strip or the saved JPEG.
+	if t := transform_for(scrub.clip_path); t.rotate90 != 0 || t.mirror || t.flip {
+		tout, tow, toh := transform_frame_rgb(rgba, int(tw), int(th), t)
+		delete(rgba)
+		rgba, tw, th = tout, i32(tow), i32(toh)
+	}
+	defer delete(rgba)
+	// Stale slot: unload before the new upload (no texture-ID growth).
+	unload_fullres()
+	tex := upload_rgba_texture(rgba, tw, th)
+	if tex.id == 0 { return nil }
+	scrub.fullres = tex
+	scrub.fullres_idx = idx
+	return tex
+}
+
+// ---------------------------------------------------------------------------
 // Transform helpers (03-05 Task 1) — the scrub keymap and the transform bar
 // converge here. Each reads transform_for(scrub.clip_path), applies the step,
 // persists via set_transform (writes ~/.local/state/snappEdd/transforms.tsv,
@@ -172,6 +226,7 @@ transform_rotate :: proc(c: ^AppState, dir: int) {
 	t.rotate90 = ((t.rotate90 + dir) % 4 + 4) % 4
 	set_transform(scrub.clip_path, t)
 	unload_scrub_textures() // strip rebuilds transformed (set_transform also does this)
+	unload_fullres()        // zoomed preview invalidates with the strip (03-06 Task 2)
 }
 
 // toggle_mirror — flip the clip's horizontal-mirror flag and persist.
@@ -180,6 +235,7 @@ toggle_mirror :: proc(c: ^AppState) {
 	t.mirror = !t.mirror
 	set_transform(scrub.clip_path, t)
 	unload_scrub_textures()
+	unload_fullres()
 }
 
 // toggle_flip — flip the clip's vertical-flip flag and persist.
@@ -188,6 +244,7 @@ toggle_flip :: proc(c: ^AppState) {
 	t.flip = !t.flip
 	set_transform(scrub.clip_path, t)
 	unload_scrub_textures()
+	unload_fullres()
 }
 
 // ensure_scrub_clip (re)initializes the session when the open clip changed:
@@ -216,8 +273,7 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	// Zoom resets on clip change (03-06): the new clip opens at fit.
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
-	scrub.fullres = rl.Texture2D{}
-	scrub.fullres_idx = -1
+	unload_fullres() // clip change frees the lazy full-res slot (03-06 Task 2)
 	pinch_prev_dist = 0
 
 	strip := preview_for(&preview_cache, c.scrub_path, SCRUB_PREVIEW_W)
@@ -719,7 +775,7 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 	sp := (^ScrubPayload)(payload_ptr)
 	box := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
 	if sp.slot == -1 {
-		draw_scrub_preview(box)
+		draw_scrub_preview(c, box)
 	} else if sp.slot == -2 {
 		draw_scrub_output_box(c, box)
 	} else {
@@ -728,9 +784,44 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 }
 
 // draw_scrub_preview — the current unique frame, aspect-fit (letterboxed)
-// inside preview_area.
-draw_scrub_preview :: proc(box: rl.Rectangle) {
+// inside preview_area. While zoomed (03-06 Task 2) the lazy full-res slot
+// replaces the 720 px strip texture instead — sharp at native detail; the
+// filmstrip keeps drawing strip textures as today.
+draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
 	if len(scrub.uniques) == 0 { return }
+	// Full-res slot lifecycle (03-06 Task 2): the slot exists only while
+	// zoomed in — every path that returns zoom to 1.0 (Esc, wheel-out,
+	// pinch-out, Ctrl+Minus snap-back) frees it here at the top of the draw.
+	if scrub.zoom <= 1.0 && scrub.fullres.id != 0 { unload_fullres() }
+	if scrub.zoom > 1.0 {
+		if ft := ensure_fullres(c); ft != nil {
+			tex := ft.?
+			fit_sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+			if fit_sc > 0 {
+				// Native bound (research set E): the draw never exceeds 1
+				// screen px per texel — dest = fit × zoom ≤ native ⟺
+				// zoom ≤ 1/fit_sc; clamp to the native bound instead of
+				// magnifying blur (fit draws ~924–1344 px from native
+				// 3504 → ≈2.6–3.8× before camera-limited pixelation).
+				if scrub.zoom > 1.0/fit_sc { scrub.zoom = 1.0/fit_sc }
+				dw := f32(tex.width)*fit_sc*scrub.zoom
+				dh := f32(tex.height)*fit_sc*scrub.zoom
+				clamp_pan_scrub(dw, dh) // frame edges cannot pass the preview center
+				dst := rl.Rectangle{
+					box.x + (box.width - dw)/2 + scrub.pan.x,
+					box.y + (box.height - dh)/2 + scrub.pan.y,
+					dw, dh,
+				}
+				src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+				// In-place (decision 13): scissor the zoomed draw to the
+				// preview area so it never spills over the surrounding bars.
+				rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
+				rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+				rl.EndScissorMode()
+				return
+			}
+		}
+	}
 	t := strip_texture(scrub.current_unique)
 	if t == nil {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
