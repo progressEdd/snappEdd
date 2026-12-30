@@ -58,14 +58,20 @@ state: AppState
 app_font: rl.Font
 
 load_app_font :: proc() -> rl.Font {
-	// libc.getenv (not core:os.get_env): this Odin build exposes no os.getenv,
-	// and libc.getenv is already the env idiom in this file (SNAPPEDD_UI_SCALE).
+	// NOTE: raylib 6.2's LoadFont silently returns the DEFAULT font when the
+	// file won't open (texture.id != 0 either way — probe: LoadFont
+	// "/nonexistent" → texture.id 2 == GetFontDefault().texture.id), so each
+	// candidate path is existence-probed first; "loadable" means a real file.
 	if ep := libc.getenv("SNAPPEDD_FONT"); ep != nil {
 		p := string(ep)
-		if f := rl.LoadFont(ep); f.texture.id != 0 { return f }
+		if _, err := os.stat(p, context.temp_allocator); err == nil {
+			if f := rl.LoadFont(ep); f.texture.id != 0 { return f }
+		}
 		fmt.eprintf("snappEdd: SNAPPEDD_FONT=%s failed to load — falling back\n", p)
 	}
-	if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
+	if _, err := os.stat("vendor/fonts/JetBrainsMono-Regular.ttf", context.temp_allocator); err == nil {
+		if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
+	}
 	fmt.eprintln("snappEdd: vendored JetBrains Mono missing — GetFontDefault fallback (text will render soft)")
 	return rl.GetFontDefault()
 }
