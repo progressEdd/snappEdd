@@ -17,6 +17,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import rl "vendor:raylib"
 
 MediaKind :: enum { JPG, MP4, Other }
@@ -25,6 +26,7 @@ Entry :: struct {
 	name, path: string,
 	kind:       MediaKind,
 	size:       int,
+	date:       string, // "YYYY-MM-DD" — EXIF DateTimeOriginal, mtime fallback
 }
 
 // counts returns the still/clip tallies for the status bar's
@@ -44,8 +46,9 @@ counts :: proc(entries: []Entry) -> (images, videos: int) {
 }
 
 // scan_folder lists dir (no recursion), keeps only JPG + MP4 regular files
-// (Other excluded), and returns the entries sorted by name — so
-// P1020803.MP4 and P1020803_f0042.JPG sit near each other. Returns a
+// (Other excluded), stamps each entry's date (EXIF DateTimeOriginal first,
+// mtime fallback — 03-07), and returns the entries sorted date-then-name —
+// so P1020803.MP4 and P1020803_f0042.JPG sit near each other. Returns a
 // non-empty error string when the folder cannot be read; the caller keeps
 // the app running on a bad path (Task 4).
 scan_folder :: proc(dir: string) -> ([]Entry, string) {
@@ -66,7 +69,8 @@ scan_folder :: proc(dir: string) -> ([]Entry, string) {
 			return nil, "scan: path allocation failed"
 		}
 		name := strings.clone(fi.name, context.allocator)
-		_, aerr := append(&entries, Entry{name = name, path = joined, kind = kind, size = int(fi.size)})
+		date := entry_date_stamp(joined, kind, fi.modification_time)
+		_, aerr := append(&entries, Entry{name = name, path = joined, kind = kind, size = int(fi.size), date = date})
 		if aerr != nil {
 			delete(joined)
 			delete(name)
@@ -77,8 +81,81 @@ scan_folder :: proc(dir: string) -> ([]Entry, string) {
 	}
 	os.file_info_slice_delete(fis, context.allocator)
 
-	sort_entries_by_name(entries[:])
+	sort_entries_by_date_name(entries[:])
 	return entries[:], ""
+}
+
+// ---------------------------------------------------------------------------
+// Date stamping (03-07): EXIF DateTimeOriginal first, mtime fallback.
+// ---------------------------------------------------------------------------
+
+// entry_date_stamp — the entry's "YYYY-MM-DD" date. Bounded head read
+// (MP4 → MP4_HEAD_CAP → find_pana_app1; JPG → JPG_HEAD_CAP →
+// find_jpeg_app1), then the DateTimeOriginal walk; when EXIF yields nothing
+// (no APP1, no SubIFD date, unreadable file), the file's mtime carries the
+// date instead — no entry is ever skipped for missing metadata.
+entry_date_stamp :: proc(path: string, kind: MediaKind, mtime: time.Time) -> string {
+	cap_bytes := MP4_HEAD_CAP
+	find_app1 := find_pana_app1
+	if kind == .JPG {
+		cap_bytes = JPG_HEAD_CAP
+		find_app1 = find_jpeg_app1
+	}
+	head, err := read_head(path, cap_bytes)
+	if err == "" {
+		defer delete(head)
+		if app1 := find_app1(head); app1 != nil {
+			if d := parse_datetime_original(app1); d != nil {
+				return d.?
+			}
+		}
+	}
+	return mtime_to_date(mtime)
+}
+
+// mtime_to_date — seconds-since-epoch → days-since-epoch → "YYYY-MM-DD".
+// Floor division keeps pre-epoch mtimes on the right day.
+mtime_to_date :: proc(t: time.Time) -> string {
+	sec := time.time_to_unix(t)
+	z := sec / 86400
+	if sec < 0 && sec % 86400 != 0 { z -= 1 }
+	return days_to_date(z)
+}
+
+// days_to_date — Howard Hinnant's civil_from_days: days since the Unix epoch
+// (1970-01-01) → y/m/d in pure integer arithmetic (no libc time.h), then
+// zero-padded "YYYY-MM-DD". The returned string owns its bytes.
+days_to_date :: proc(z_in: i64) -> string {
+	z := z_in + 719468 // shift era origin to 0000-03-01 so year ≥ 0
+	era := z / 146097
+	if z < 0 && z % 146097 != 0 { era -= 1 }
+	doe := z - era*146097                      // day of era [0, 146096]
+	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe / 4 - yoe / 100) // day of year [0, 365]
+	mp := (5*doy + 2) / 153                   // March-based month index
+	d := doy - (153*mp + 2) / 5 + 1
+	m := mp
+	if mp < 10 {
+		m = mp + 3
+	} else {
+		m = mp - 3
+	}
+	if m <= 2 { y += 1 }
+	// Zero-padded formatting without fmt width flags (not every Odin build
+	// pads with zeros): fixed 10-byte buffer, cloned into an owned string.
+	b: [10]u8
+	b[0] = u8('0' + (y/1000) % 10)
+	b[1] = u8('0' + (y/100) % 10)
+	b[2] = u8('0' + (y/10) % 10)
+	b[3] = u8('0' + y % 10)
+	b[4] = '-'
+	b[5] = u8('0' + m/10)
+	b[6] = u8('0' + m % 10)
+	b[7] = '-'
+	b[8] = u8('0' + d/10)
+	b[9] = u8('0' + d % 10)
+	return strings.clone(string(b[:]), context.allocator)
 }
 
 // ext_kind classifies by file extension, case-insensitively:
@@ -107,13 +184,17 @@ lower_ascii :: proc(c: u8) -> u8 {
 	return c
 }
 
-// sort_entries_by_name — insertion sort by byte order (n ≈ 1228, one-shot;
-// stable and dependency-free). Plain lexicographic order is what puts the
-// MP4 and its camera-extracted JPG neighbours together.
-sort_entries_by_name :: proc(entries: []Entry) {
+// sort_entries_by_date_name — insertion sort by (date, name) byte order
+// (n ≈ 1228, one-shot; stable and dependency-free). Date groups the grid;
+// the name tie-break keeps the MP4 and its camera-extracted JPG neighbours
+// adjacent within a date group.
+sort_entries_by_date_name :: proc(entries: []Entry) {
 	for i := 1; i < len(entries); i += 1 {
 		j := i
-		for j > 0 && strings.compare(entries[j-1].name, entries[j].name) > 0 {
+		for j > 0 {
+			lt := strings.compare(entries[j-1].date, entries[j].date)
+			if lt == 0 { lt = strings.compare(entries[j-1].name, entries[j].name) }
+			if lt <= 0 { break }
 			entries[j], entries[j-1] = entries[j-1], entries[j]
 			j -= 1
 		}
