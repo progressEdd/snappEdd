@@ -17,6 +17,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import rl "vendor:raylib"
 
 MediaKind :: enum { JPG, MP4, Other }
@@ -25,6 +26,7 @@ Entry :: struct {
 	name, path: string,
 	kind:       MediaKind,
 	size:       int,
+	date:       string, // "YYYY-MM-DD" — EXIF DateTimeOriginal, mtime fallback (03-07)
 }
 
 // counts returns the still/clip tallies for the status bar's
@@ -44,10 +46,11 @@ counts :: proc(entries: []Entry) -> (images, videos: int) {
 }
 
 // scan_folder lists dir (no recursion), keeps only JPG + MP4 regular files
-// (Other excluded), and returns the entries sorted by name — so
-// P1020803.MP4 and P1020803_f0042.JPG sit near each other. Returns a
-// non-empty error string when the folder cannot be read; the caller keeps
-// the app running on a bad path (Task 4).
+// (Other excluded), and returns the entries sorted date-then-name (03-07:
+// every entry stamped "YYYY-MM-DD" — EXIF DateTimeOriginal first, file mtime
+// as fallback — so P1020803.MP4 and P1020803_f0042.JPG still sit adjacent
+// within a date group). Returns a non-empty error string when the folder
+// cannot be read; the caller keeps the app running on a bad path (Task 4).
 scan_folder :: proc(dir: string) -> ([]Entry, string) {
 	fis, err := os.read_directory_by_path(dir, -1, context.allocator)
 	if err != nil {
@@ -66,10 +69,14 @@ scan_folder :: proc(dir: string) -> ([]Entry, string) {
 			return nil, "scan: path allocation failed"
 		}
 		name := strings.clone(fi.name, context.allocator)
-		_, aerr := append(&entries, Entry{name = name, path = joined, kind = kind, size = int(fi.size)})
+		// 03-07 Task 1: stamp the capture date — bounded head read → EXIF
+		// DateTimeOriginal, mtime fallback when no EXIF date is present.
+		date := stamp_entry_date(joined, kind, fi.modification_time)
+		_, aerr := append(&entries, Entry{name = name, path = joined, kind = kind, size = int(fi.size), date = date})
 		if aerr != nil {
 			delete(joined)
 			delete(name)
+			delete(date)
 			os.file_info_slice_delete(fis, context.allocator)
 			delete(entries)
 			return nil, "scan: entry allocation failed"
@@ -77,8 +84,84 @@ scan_folder :: proc(dir: string) -> ([]Entry, string) {
 	}
 	os.file_info_slice_delete(fis, context.allocator)
 
-	sort_entries_by_name(entries[:])
+	sort_entries_date_name(entries[:])
 	return entries[:], ""
+}
+
+// stamp_entry_date — one entry's "YYYY-MM-DD": fetch the bounded head
+// (MP4 → MP4_HEAD_CAP → find_pana_app1; JPG → JPG_HEAD_CAP →
+// find_jpeg_app1), run parse_datetime_original; when nil (or no APP1 /
+// unreadable head), fall back to the file's mtime. MP4 live photos: the
+// head read covers the PANA atom; if the clip's PANA EXIF carries no
+// SubIFD date, the mtime fallback applies.
+stamp_entry_date :: proc(path: string, kind: MediaKind, mtime: time.Time) -> string {
+	switch kind {
+	case .MP4:
+		data, err := read_head(path, MP4_HEAD_CAP)
+		if err == "" {
+			defer delete(data)
+			if app1 := find_pana_app1(data); app1 != nil {
+				if d := parse_datetime_original(app1); d != nil { return d.? }
+			}
+		}
+	case .JPG:
+		data, err := read_head(path, JPG_HEAD_CAP)
+		if err == "" {
+			defer delete(data)
+			if app1 := find_jpeg_app1(data); app1 != nil {
+				if d := parse_datetime_original(app1); d != nil { return d.? }
+			}
+		}
+	case .Other:
+	}
+	return date_from_unix(time.time_to_unix(mtime))
+}
+
+// date_from_unix — "YYYY-MM-DD" from unix seconds via Howard Hinnant's
+// civil-from-days algorithm (days-since-epoch → y/m/d, pure integer
+// arithmetic — no libc time.h). Epoch-relative, so the date is UTC-day based.
+date_from_unix :: proc(sec: i64) -> string {
+	day_num := floor_div_i64(sec, 86400) // days since 1970-01-01 (floor)
+	z := day_num + 719468                // shift era so March is month 1
+	era := floor_div_i64(z, 146097)
+	doe := z - era*146097 //                       [0, 146096]
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365 // [0, 399]
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100) //               [0, 365]
+	// March-based day-of-year → calendar month/day (Hinnant canonical tail):
+	// mp = 0 → March … mp = 9 → December, mp = 10/11 → January/February.
+	mp := (5*doy + 2) / 153 // [0, 11]
+	day := doy - (153*mp + 2)/5 + 1 //                       [1, 31]
+	mon := int(mp) + 3
+	if mp >= 10 { mon = int(mp) - 9 } // [1, 12]
+	// Canonical return is y + (m <= 2): the march-based year y already
+	// counts Jan/Feb of the NEXT calendar year inside y.
+	year := y
+	if mon <= 2 { year += 1 }
+	yr := year
+	// Format "YYYY-MM-DD" (10 bytes; years past 9999 clamp formatting-wise —
+	// camera dates are four digits, this is belt-and-braces).
+	buf: [16]u8
+	p := 0
+	for div := i64(1000); div > 0; div /= 10 {
+		buf[p] = u8('0' + int((yr/div) % 10))
+		p += 1
+	}
+	buf[p] = '-'; p += 1
+	buf[p] = u8('0' + mon/10); p += 1
+	buf[p] = u8('0' + mon%10); p += 1
+	buf[p] = '-'; p += 1
+	buf[p] = u8('0' + day/10); p += 1
+	buf[p] = u8('0' + day%10); p += 1
+	return strings.clone(string(buf[:p]), context.allocator)
+}
+
+// floor_div_i64 — Euclidean-style floor division (Hinnant's algorithm needs
+// floor, and Odin's `/` truncates toward zero).
+floor_div_i64 :: proc(a, b: i64) -> i64 {
+	q := a / b
+	if a % b != 0 && ((a < 0) != (b < 0)) { q -= 1 }
+	return q
 }
 
 // ext_kind classifies by file extension, case-insensitively:
@@ -107,13 +190,17 @@ lower_ascii :: proc(c: u8) -> u8 {
 	return c
 }
 
-// sort_entries_by_name — insertion sort by byte order (n ≈ 1228, one-shot;
-// stable and dependency-free). Plain lexicographic order is what puts the
-// MP4 and its camera-extracted JPG neighbours together.
-sort_entries_by_name :: proc(entries: []Entry) {
+// sort_entries_date_name — insertion sort by (date, name) byte order
+// (n ≈ 1228, one-shot; stable and dependency-free). Date-first grouping
+// (03-07) with the name tie-break keeps P1020803.MP4 and its camera-extracted
+// JPG neighbours adjacent inside each date group.
+sort_entries_date_name :: proc(entries: []Entry) {
 	for i := 1; i < len(entries); i += 1 {
 		j := i
-		for j > 0 && strings.compare(entries[j-1].name, entries[j].name) > 0 {
+		for j > 0 {
+			cmp := strings.compare(entries[j-1].date, entries[j].date)
+			if cmp == 0 { cmp = strings.compare(entries[j-1].name, entries[j].name) }
+			if cmp <= 0 { break }
 			entries[j], entries[j-1] = entries[j-1], entries[j]
 			j -= 1
 		}

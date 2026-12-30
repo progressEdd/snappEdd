@@ -14,6 +14,7 @@ package app
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 
 // ISO base-media box-type fourcc tags (big-endian).
 BOX_MOOV :: 0x6d6f6f76 // 'moov'
@@ -75,8 +76,133 @@ read_whole_file :: proc(path: string) -> (data: []u8, err: string) {
 }
 
 // ---------------------------------------------------------------------------
+// Date grouping (03-07 Task 1): bounded head reads + EXIF DateTimeOriginal.
+// ---------------------------------------------------------------------------
+
+MP4_HEAD_CAP :: 2 * 1024 * 1024 // PANA lives in moov/udta before mdat
+JPG_HEAD_CAP :: 256 * 1024      // camera JPEG APP1 is within the first 256 KiB
+
+// read_head — reads AT MOST `cap` bytes of path into a fresh buffer (the
+// bounded-read replacement for whole-file reads on the scan path: the APP1
+// we care about sits near the head of both container shapes). Returns the
+// bytes actually read (≤ cap) and "" on success; the buffer is the caller's
+// to delete.
+read_head :: proc(path: string, cap: int) -> ([]u8, string) {
+	f, oerr := os.open(path)
+	if oerr != nil do return nil, fmt.aprintf("exif: cannot open %s", path)
+	defer os.close(f)
+	data := make([]u8, cap)
+	n, rerr := os.read(f, data)
+	if rerr != nil do return nil, fmt.aprintf("exif: cannot read %s", path)
+	return data[:n], ""
+}
+
+// TIFF IFD entry types referenced by the date walk.
+TIFF_TYPE_ASCII :: 2
+TIFF_TYPE_LONG  :: 4
+
+// EXIF tags walked for the capture date.
+TAG_EXIF_SUBIFD       :: 0x8769 // ExifSubIFD offset (LONG) in IFD0
+TAG_DATETIME_ORIGINAL :: 0x9003 // DateTimeOriginal ASCII in the SubIFD
+
+// parse_datetime_original — walk the TIFF block inside a lifted APP1:
+//   byte order ("II" little / "MM" big, from the first 2 bytes)
+//   → IFD0 entries → tag 0x8769 (ExifSubIFD offset, LONG)
+//   → SubIFD entries → tag 0x9003 (DateTimeOriginal, ASCII
+//     "YYYY:MM:DD HH:MM:SS\0")
+// Returns "YYYY-MM-DD" (context-allocated) or nil when any step is
+// missing/malformed. Bounds-check every offset against the APP1 length —
+// never trust the file.
+parse_datetime_original :: proc(app1: []u8) -> Maybe(string) {
+	// app1 = FFE1 ++ len16 ++ "Exif\0\0" ++ TIFF header; the marker and
+	// segment length occupy [0,4), the "Exif\0\0" magic [4,10), so the TIFF
+	// base is app1[10:], and every IFD offset inside is relative to it.
+	if len(app1) < 10+8 do return nil
+	tiff := 10
+	little := false
+	if app1[tiff] == 'I' && app1[tiff+1] == 'I' {
+		little = true
+	} else if app1[tiff] == 'M' && app1[tiff+1] == 'M' {
+		little = false
+	} else {
+		return nil // unknown byte order
+	}
+	if ifd_u16(app1, tiff+2, little) != 42 { return nil } // TIFF magic 0x2a
+	ifd0_off := int(ifd_u32(app1, tiff+4, little))
+	ifd0 := tiff + ifd0_off
+	if ifd0 < tiff || ifd0+2 > len(app1) { return nil }
+
+	// IFD0 → tag 0x8769 (ExifSubIFD offset, LONG, count 1 — value is inline).
+	sub_entry, sub_val, sub_cnt, sub_typ, sub_ok := ifd_find(app1, ifd0, TAG_EXIF_SUBIFD, little)
+	_ = sub_entry
+	if !sub_ok || sub_typ != TIFF_TYPE_LONG || sub_cnt != 1 { return nil }
+	sub_ifd := tiff + int(sub_val)
+	if sub_ifd < tiff || sub_ifd+2 > len(app1) { return nil }
+
+	// SubIFD → tag 0x9003 (DateTimeOriginal, ASCII "YYYY:MM:DD HH:MM:SS\0").
+	dt_entry, dt_val, dt_cnt, dt_typ, dt_ok := ifd_find(app1, sub_ifd, TAG_DATETIME_ORIGINAL, little)
+	if !dt_ok || dt_typ != TIFF_TYPE_ASCII { return nil }
+	if dt_cnt < 11 { return nil } // need "YYYY-MM-DD" + NUL at minimum
+	// ASCII values ≤ 4 bytes ride inline in the entry's value field; longer
+	// values sit at tiff-relative offset dt_val.
+	data_off := tiff + int(dt_val)
+	if dt_cnt <= 4 { data_off = dt_entry + 8 }
+	if data_off+10 > len(app1) { return nil }
+	// Validate the shape: digits + ':' separators at the EXIF positions.
+	for i := 0; i < 10; i += 1 {
+		b := app1[data_off+i]
+		if i == 4 || i == 7 {
+			if b != ':' { return nil }
+		} else if b < '0' || b > '9' {
+			return nil
+		}
+	}
+	out: [10]u8
+	for i := 0; i < 4; i += 1 { out[i] = app1[data_off+i] }
+	out[4] = '-'
+	out[5] = app1[data_off+5]
+	out[6] = app1[data_off+6]
+	out[7] = '-'
+	out[8] = app1[data_off+8]
+	out[9] = app1[data_off+9]
+	return strings.clone(string(out[:]), context.allocator)
+}
+
+// ---------------------------------------------------------------------------
 // Internals: box walk and byte helpers (all big-endian, per ISO BMFF).
 // ---------------------------------------------------------------------------
+
+// TIFF-field byte-order readers: `little` selects little-endian ("II"),
+// big-endian ("MM") otherwise.
+ifd_u16 :: proc(d: []u8, off: int, little: bool) -> u32 {
+	if little { return u32(d[off]) | u32(d[off+1]) << 8 }
+	return u32(d[off]) << 8 | u32(d[off+1])
+}
+
+ifd_u32 :: proc(d: []u8, off: int, little: bool) -> u32 {
+	if little {
+		return u32(d[off]) | u32(d[off+1]) << 8 | u32(d[off+2]) << 16 | u32(d[off+3]) << 24
+	}
+	return be_u32(d, off)
+}
+
+// Walks ONE IFD at ifd_off (absolute index into d), returning the first
+// entry with tag `tag`: (entry_off, raw value-field u32, count, type).
+// Malformed/truncated IFDs bail with found=false — offsets are never
+// trusted beyond len(d).
+ifd_find :: proc(d: []u8, ifd_off: int, tag: u16, little: bool) -> (entry_off: int, val: u32, cnt: u32, typ: u16, found: bool) {
+	if ifd_off < 0 || ifd_off+2 > len(d) { return }
+	n := int(ifd_u16(d, ifd_off, little))
+	base := ifd_off + 2
+	for i := 0; i < n; i += 1 {
+		e := base + i*12
+		if e+12 > len(d) { return } // truncated IFD — stop, never overrun
+		if u16(ifd_u16(d, e, little)) == tag {
+			return e, ifd_u32(d, e+8, little), ifd_u32(d, e+4, little), u16(ifd_u16(d, e+2, little)), true
+		}
+	}
+	return
+}
 
 // Walks ONE level of boxes in d[start:end), returning the payload range
 // [bs, be) of the first box whose type is `typ`. A box's `size` is the
