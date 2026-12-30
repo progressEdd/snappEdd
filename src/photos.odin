@@ -166,6 +166,10 @@ AppState :: struct {
 	thumb_hits:  map[string]int,           // path → hit count; eviction picks the min (03-03 Task 1)
 	thumb_seq:   map[string]int,           // path → insertion counter; eviction tie-break: first inserted (03-03 Task 1)
 	thumb_bad:   map[string]bool,          // negative cache: decode already failed (placeholder tiles)
+
+	// --- emit-stamp protection (03-03 Task 2) ---
+	thumb_emit_stamp: map[string]int, // path → frame counter of the last frame that emitted it
+	frame_count:      int,            // incremented once per frame in main; the emit-stamp clock
 }
 
 // thumb_insert_seq — monotonic insertion counter backing thumb_seq's
@@ -477,8 +481,13 @@ thumb_pending_clear :: proc(path: string) {
 // evict_thumbs_beyond_cap — min-hit-count eviction past THUMB_CACHE_CAP: the
 // texture with the lowest hit count is unloaded and dropped (tie-break:
 // first inserted — thumb_seq). A texture still being displayed is hit every
-// frame through thumb_for, so it never sorts to the bottom. (Odin maps have
-// no single-key delete, so each map is rebuilt without the evicted key —
+// frame through thumb_for, so it never sorts to the bottom. On top of that,
+// emit-stamp protection (03-03 Task 2): a path stamped with the CURRENT frame
+// counter by build_gallery is in the live emit set and is never an eviction
+// candidate; when every entry is emit-stamped, eviction stops and the cache
+// transiently exceeds the cap rather than evicting live tiles (the invariant
+// the old LRU comment claimed but FIFO never enforced). (Odin maps have no
+// single-key delete, so each map is rebuilt without the evicted key —
 // eviction is rare and the maps are bounded by the cap.)
 evict_thumbs_beyond_cap :: proc(c: ^AppState) {
 	for len(c.thumbs) > THUMB_CACHE_CAP {
@@ -486,12 +495,13 @@ evict_thumbs_beyond_cap :: proc(c: ^AppState) {
 		best_hits, best_seq := 0, 0
 		found := false
 		for k in c.thumbs {
+			if s, ok := c.thumb_emit_stamp[k]; ok && s == c.frame_count { continue } // live emit set
 			hits := c.thumb_hits[k]
 			if !found || hits < best_hits || (hits == best_hits && c.thumb_seq[k] < best_seq) {
 				best, best_hits, best_seq, found = k, hits, c.thumb_seq[k], true
 			}
 		}
-		if !found { break } // nothing evictable — keep the cache as-is
+		if !found { break } // every candidate is emit-stamped — stop at the cap, keep live tiles
 		if t, ok := c.thumbs[best]; ok { rl.UnloadTexture(t) }
 		fresh := make(map[string]rl.Texture2D, THUMB_CACHE_CAP)
 		for k, v in c.thumbs {

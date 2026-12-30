@@ -79,6 +79,10 @@ main :: proc() {
 	for !rl.WindowShouldClose() {
 		apply_window_size()
 
+		// 03-03 Task 2: the emit-stamp clock — build_gallery stamps every
+		// path it emits with this counter; eviction skips stamped paths.
+		state.frame_count += 1
+
 		// 1. feed raylib mouse/keyboard state into Clay's hit-test grid
 		mouse := rl.GetMousePosition()
 		update_clay_pointer(mouse, rl.IsMouseButtonDown(.LEFT))
