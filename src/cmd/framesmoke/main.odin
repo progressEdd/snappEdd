@@ -11,10 +11,11 @@ package main
 //
 //   <basename> | raw=30 unique=<U> badges=[indices] tilts=[…]
 //
-// Exits non-zero if any clip fails to decode, or if dedupe leaves 30/30
-// unique on a clip whose consecutive frames are byte-identical in dHash
-// (that would mean the dedupe threshold is broken, not that the clip is
-// genuinely 30 distinct frames).
+// Exits non-zero if any clip fails to decode, or if the novelty floor
+// collapses a clip that demonstrably has motion: max consecutive-frame
+// novelty ≥ NOVELTY_MIN_MEAN_DELTA with unique=1 means dedupe is broken,
+// not that the clip is a still (research set A's mirror failure — 03-01
+// Task 3; the old byte-identical-dHash check is replaced).
 
 import "core:fmt"
 import "core:os"
@@ -74,6 +75,21 @@ main :: proc() {
 		uniq := app.unique_frame_indices(frames)
 		badges := app.level_badges(frames, uniq)
 
+		// Novelty metric (same mean_abs_delta over luma_grid grids the dedupe
+		// uses): the largest consecutive-frame novelty inside the clip.
+		grids := make([][]f32, len(frames))
+		for i := 0; i < len(frames); i += 1 {
+			grids[i] = make([]f32, app.NOVELTY_GW * app.NOVELTY_GH)
+			app.luma_grid(frames[i], grids[i])
+		}
+		max_consecutive_delta: f32 = 0
+		for i := 1; i < len(frames); i += 1 {
+			d := app.mean_abs_delta(grids[i-1], grids[i])
+			if d > max_consecutive_delta { max_consecutive_delta = d }
+		}
+		for g in grids { delete(g) }
+		delete(grids)
+
 		// tilts for every unique frame (99 ⇒ "no horizon") — built with
 		// aprintf (no runtime string concatenation in this dialect).
 		tilt_str := ""
@@ -88,20 +104,17 @@ main :: proc() {
 				if len(badge_str) == 0 { badge_str = bpiece } else { badge_str = fmt.aprintf("%s, %s", badge_str, bpiece) }
 			}
 		}
-		fmt.printf("%s | raw=%d unique=%d badges=[%s] tilts=[%s]\n",
-			app_scrub_basename(clip), len(frames), len(uniq), badge_str, tilt_str)
+		fmt.printf("%s | raw=%d unique=%d max=%.1f badges=[%s] tilts=[%s]\n",
+			app_scrub_basename(clip), len(frames), len(uniq), max_consecutive_delta, badge_str, tilt_str)
 
-		// Sanity: 30/30 unique is only OK if no two consecutive frames share
-		// a dHash — otherwise dedupe is broken (Task 1's threshold bar).
-		if len(uniq) == len(frames) && len(frames) > 1 {
-			for i := 1; i < len(frames); i += 1 {
-				if app.hash_dist(app.dhash(frames[i-1]), app.dhash(frames[i])) == 0 {
-					fmt.eprintf("%s | DEDUPE-FAIL: consecutive frames share a dHash but stayed unique\n",
-						app_scrub_basename(clip))
-					bad = true
-					break
-				}
-			}
+		// DEDUPE-FAIL (03-01 Task 3): real motion (consecutive novelty ≥ the
+		// novelty floor) collapsed to a single unique frame — the mirror of
+		// the old byte-identical-dHash failure, and exactly what P1040791
+		// showed under the dHash policy.
+		if max_consecutive_delta >= app.NOVELTY_MIN_MEAN_DELTA && len(uniq) == 1 {
+			fmt.eprintf("%s | DEDUPE-FAIL: consecutive novelty %.1f ≥ floor %.1f but unique=1\n",
+				app_scrub_basename(clip), max_consecutive_delta, app.NOVELTY_MIN_MEAN_DELTA)
+			bad = true
 		}
 		for i := 0; i < len(frames); i += 1 { delete(frames[i].rgb) }
 		delete(frames)
