@@ -38,6 +38,11 @@ main :: proc() {
 	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
 
 	rl.InitWindow(1280, 800, "snappEdd")
+
+	// VFX-02: the ONE font for the whole app — must load after InitWindow,
+	// raylib font loading requires the GL context.
+	app_font = load_app_font()
+
 	rl.SetWindowMinSize(640, 400)
 	rl.SetTargetFPS(60)
 	defer rl.CloseWindow()

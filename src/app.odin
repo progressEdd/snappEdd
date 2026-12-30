@@ -27,6 +27,24 @@ COLOR_BACKGROUND :: rl.Color{18, 18, 18, 255} // bg {18,18,18}
 COLOR_BAR        :: rl.Color{28, 28, 28, 255} // bars {28,28,28}
 COLOR_TEXT       :: rl.Color{220, 220, 220, 255}
 
+// app_font — the ONE font for the whole app (VFX-02). Load order:
+//   1. $SNAPPEDD_FONT if set and loadable (override for testing)
+//   2. vendor/fonts/JetBrainsMono-Regular.ttf (vendored, the shipped path)
+//   3. rl.GetFontDefault() + stderr warning (degraded, logged)
+app_font: rl.Font
+
+load_app_font :: proc() -> rl.Font {
+	// core:os has no getenv in this Odin build; libc.getenv matches the
+	// existing SNAPPEDD_UI_SCALE pattern in detect_ui_scale above.
+	if s := libc.getenv("SNAPPEDD_FONT"); s != nil {
+		if f := rl.LoadFont(cstring(s)); f.texture.id != 0 { return f }
+		fmt.eprintf("snappEdd: SNAPPEDD_FONT=%s failed to load — falling back\n", string(s))
+	}
+	if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
+	fmt.eprintln("snappEdd: vendored JetBrains Mono missing — GetFontDefault fallback (text will render soft)")
+	return rl.GetFontDefault()
+}
+
 // --- DPI scaling (02-CONTEXT decisions 5/6: content-scale-aware, whole UI) ---
 ui_scale: f32 = 1.0
 

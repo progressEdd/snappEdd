@@ -34,3 +34,5 @@ Odin (language toolchain, not vendored)
     The Odin compiler used to build snappEdd is itself distributed under
     the zlib license (see the Odin project's LICENSE). It is a build-time
     dependency only and is not redistributed with the app.
+
+vendor/fonts/JetBrainsMono-Regular.ttf — JetBrains Mono, SIL Open Font License 1.1; from nixpkgs nerd-fonts.jetbrains-mono
