@@ -84,6 +84,14 @@ ScrubSession :: struct {
 	output_focus:  bool,     // output field takes typed characters while focused
 	status_error:  string,   // last error (replaces the status line)
 	saved_name:    string,   // last saved basename ("· saved <name>" suffix)
+	// --- VFX-06 (03-06): in-place zoom/pan in the scrub view (decision 13) ---
+	zoom:        f32,      // 1.0 = fit-to-preview; > 1.0 while zoomed in
+	pan:         rl.Vector2, // pan offset in screen px (zoomed state)
+	fullres:     rl.Texture2D, // lazy full-res texture for the current frame (id 0 = none)
+	fullres_idx: int,    // clip frame index fullres belongs to (-1 = none)
+	pinch_dist:  f32,     // pinch gesture: last inter-point distance (≤ 0 = no gesture)
+	last_dw:     f32,     // last drawn zoomed-frame width (px) — the pan-clamp bound
+	last_dh:     f32,     // last drawn zoomed-frame height (px)
 }
 
 scrub: ScrubSession
@@ -124,6 +132,12 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	delete(strip_tilt_labels) // no stale labels from the previous clip
 	scrub.current_unique = 0
 	scrub.strip_scroll_x = 0
+	// VFX-06 (03-06 Task 1): a fresh clip starts at fit — zoom, pan, and the
+	// pinch gesture reset alongside the other session resets.
+	scrub.zoom = 1.0
+	scrub.pan = rl.Vector2{0, 0}
+	scrub.fullres_idx = -1
+	scrub.pinch_dist = 0
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
 	scrub.output_focus = false
 	scrub.status_error = ""
@@ -186,6 +200,66 @@ strip_texture :: proc(slot: int) -> Maybe(rl.Texture2D) {
 	if tex.id == 0 { return nil }
 	scrub.textures[slot] = tex
 	return tex
+}
+
+// ---------------------------------------------------------------------------
+// Zoom/pan (VFX-06, 03-06 Task 1): in-place zoom inside the scrub view — no
+// new screen (CONTEXT decision 13). Inputs: Ctrl+wheel and two-finger pinch
+// and drag-pan (this file's pointer pass), Ctrl+Plus/Minus and the Esc
+// unwind (app.odin's handle_scrub_input). The gallery grid keeps its
+// tile-resize zoom — photo zoom triggers HERE, on selection (decision 7).
+// ---------------------------------------------------------------------------
+
+// scrub_preview_box — the preview-area rect, refreshed every pointer pass
+// from the preview_area custom element's bounding box. The zoom inputs and
+// drag-pan gate on it.
+scrub_preview_box: rl.Rectangle
+
+// pinch_active — a two-finger gesture is live INSIDE the preview area; while
+// true, drag-pan and filmstrip drag-scroll are suppressed mid-gesture.
+pinch_active: bool
+
+// set_scrub_zoom — one convergence point for every zoom input. Clamps ≥ 1.0
+// (fit is the floor); when the full-res slot is loaded, also clamps to the
+// native bound (1 screen px per texel — research set E: never magnify blur).
+// Snapping back to ≤ 1.0 resets pan and releases the zoom state (the zoom-exit
+// unload lifecycle — Task 2 unloads the texture here).
+set_scrub_zoom :: proc(z: f32) {
+	nz := z
+	if nz < 1.0 { nz = 1.0 }
+	if scrub.fullres.id != 0 && scrub_preview_box.width > 0 && scrub_preview_box.height > 0 {
+		sc := min(f32(scrub_preview_box.width)/f32(scrub.fullres.width), f32(scrub_preview_box.height)/f32(scrub.fullres.height))
+		if sc > 0 && nz > 1.0/sc { nz = 1.0/sc }
+	}
+	scrub.zoom = nz
+	if scrub.zoom <= 1.0 {
+		scrub.pan = rl.Vector2{0, 0}
+		scrub.fullres_idx = -1
+	}
+}
+
+// unwind_scrub_zoom — Esc's first press: back to fit-to-preview with pan
+// zeroed; the filmstrip keeps browsing from here (decision 13: Esc unwinds
+// zoom before it leaves the view).
+unwind_scrub_zoom :: proc() {
+	scrub.zoom = 1.0
+	scrub.pan = rl.Vector2{0, 0}
+	scrub.fullres_idx = -1
+}
+
+// clamp_scrub_pan — keeps the zoomed frame's edges from being dragged past
+// the preview area: pan is bounded by the frame's overflow past the area
+// (draw_scrub_preview writes the drawn size into last_dw/last_dh each frame);
+// a frame that fits the area has zero pan.
+clamp_scrub_pan :: proc() {
+	if scrub.zoom <= 1.0 {
+		scrub.pan = rl.Vector2{0, 0}
+		return
+	}
+	mx := max(0.0, (scrub.last_dw - scrub_preview_box.width) * 0.5)
+	my := max(0.0, (scrub.last_dh - scrub_preview_box.height) * 0.5)
+	scrub.pan.x = min(max(scrub.pan.x, -mx), mx)
+	scrub.pan.y = min(max(scrub.pan.y, -my), my)
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +593,65 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if clicked_outside { scrub.output_focus = false }
 	}
 
+	// --- VFX-06 zoom inputs (03-06 Task 1): preview-area rect, Ctrl+wheel,
+	// two-finger pinch, drag-pan. Runs before the filmstrip handling so a
+	// live pinch can suppress the strip's drag-scroll mid-gesture.
+	preview_box := rl.Rectangle{}
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.commandType != .Custom { continue }
+		payload_ptr := cmd.renderData.custom.customData
+		if payload_ptr == nil { continue }
+		if (^i32)(payload_ptr)^ != SCRUB_PAYLOAD_MAGIC { continue }
+		if (^ScrubPayload)(payload_ptr).slot == -1 {
+			preview_box = rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			break
+		}
+	}
+	scrub_preview_box = preview_box
+	in_preview := point_in_box(mouse, preview_box)
+
+	// Ctrl+wheel — wheel-down = zoom IN (research/context phrasing):
+	// zoom *= pow(1.25, -wheel.y), wheel.y = rl.GetMouseWheelMove().
+	if rl.IsKeyDown(.LEFT_CONTROL) && in_preview {
+		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
+			set_scrub_zoom(scrub.zoom * math.pow(1.25, -wheel))
+		}
+	}
+
+	// Two-point pinch (touch) — manual: track the inter-point distance and
+	// scale zoom by new_dist / prev_dist (prev rides in session state,
+	// scrub.pinch_dist). Inside the preview area the gesture suppresses
+	// drag-pan and filmstrip drag-scroll; outside it, nothing zooms.
+	if rl.GetTouchPointCount() >= 2 {
+		p0 := rl.GetTouchPosition(0)
+		p1 := rl.GetTouchPosition(1)
+		dx, dy := p1.x - p0.x, p1.y - p0.y
+		dist := math.sqrt(dx*dx + dy*dy)
+		if point_in_box(p0, preview_box) && point_in_box(p1, preview_box) {
+			pinch_active = true
+			if scrub.pinch_dist > 0 && dist > 0 {
+				set_scrub_zoom(scrub.zoom * dist / scrub.pinch_dist)
+			}
+			scrub.pinch_dist = dist
+		} else {
+			scrub.pinch_dist = 0
+		}
+	} else {
+		scrub.pinch_dist = 0 // gesture ended (or never two points)
+	}
+
+	// Drag-pan — while zoom > 1.0, a left-drag inside the preview area moves
+	// pan (screen px), clamped so the frame edges cannot be dragged past the
+	// preview area beyond fit (clamp_scrub_pan against the drawn size).
+	if scrub.zoom > 1.0 && !pinch_active && rl.IsMouseButtonDown(.LEFT) && in_preview {
+		if d := rl.GetMouseDelta(); d.x != 0 || d.y != 0 {
+			scrub.pan.x += d.x
+			scrub.pan.y += d.y
+			clamp_scrub_pan()
+		}
+	}
+
 	// Filmstrip drag-scroll + horizontal wheel (app-owned strip_scroll_x).
 	in_strip := false
 	for i := i32(0); i < commands.length; i += 1 {
@@ -533,7 +666,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if wheel := rl.GetMouseWheelMoveV(); wheel.x != 0 {
 			scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - wheel.x * ui(60))
 		}
-		if button_down {
+		if button_down && !pinch_active { // a live pinch suppresses strip drag-scroll
 			if d := rl.GetMouseDelta(); d.x != 0 {
 				scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - d.x)
 				drag_moved = true
@@ -570,7 +703,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	}
 	if rl.IsMouseButtonReleased(.LEFT) {
 		strip_dragging = false
-		if scrub_press_slot >= 0 && hovered_slot == scrub_press_slot && !drag_moved {
+		if scrub_press_slot >= 0 && hovered_slot == scrub_press_slot && !drag_moved && !pinch_active {
 			scrub_set_current(scrub_press_slot)
 		}
 		scrub_press_slot = -1

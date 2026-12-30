@@ -331,8 +331,25 @@ handle_scrub_input :: proc(c: ^AppState) {
 	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
 	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
 	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
+	// --- zoom key map (VFX-06, 03-06 Task 1): Ctrl+Plus / Ctrl+Minus ---
+	// Plus covers '=' (the US-layout '+' is Shift+'=') and the keypad '+';
+	// Minus covers '-' and the keypad '-'. Same clamps as every other zoom
+	// input (set_scrub_zoom: floor 1.0, native bound once fullres is loaded).
+	if rl.IsKeyDown(.LEFT_CONTROL) || rl.IsKeyDown(.RIGHT_CONTROL) {
+		if rl.IsKeyPressed(.EQUAL) || rl.IsKeyPressed(.KP_ADD) || rl.IsKeyPressed(.KP_EQUAL) {
+			set_scrub_zoom(scrub.zoom * 1.25)
+		}
+		if rl.IsKeyPressed(.MINUS) || rl.IsKeyPressed(.KP_SUBTRACT) {
+			set_scrub_zoom(scrub.zoom / 1.25)
+		}
+	}
 	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
-		c.view = .Gallery
+		if scrub.zoom > 1.0 {
+			// Esc unwinds zoom before it leaves the view (decision 13).
+			unwind_scrub_zoom()
+		} else {
+			c.view = .Gallery
+		}
 	}
 }
 
