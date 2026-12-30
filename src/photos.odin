@@ -163,9 +163,16 @@ AppState :: struct {
 
 	// --- thumbnail cache (Task 2) ---
 	thumbs:      map[string]rl.Texture2D, // key: entry path
-	thumb_order: [dynamic]string,          // LRU order; front = least-recently-used (evicted first)
+	thumb_hits:  map[string]int,           // path → hit count; eviction picks the min (03-03 Task 1)
+	thumb_seq:   map[string]int,           // path → insertion counter; eviction tie-break: first inserted (03-03 Task 1)
 	thumb_bad:   map[string]bool,          // negative cache: decode already failed (placeholder tiles)
 }
+
+// thumb_insert_seq — monotonic insertion counter backing thumb_seq's
+// first-inserted tie-break (03-03 Task 1). Never reset: a session-scoped int
+// cannot plausibly overflow, and overflow-friendliness beats a wrap that
+// would scramble tie order.
+thumb_insert_seq: int
 
 // thumb_for returns the cached thumbnail texture for entry e — CACHE-ONLY
 // (02-03): decode now happens exclusively in the thumb worker
@@ -178,7 +185,7 @@ AppState :: struct {
 // `Maybe(T)` — same semantics.)
 thumb_for :: proc(c: ^AppState, e: Entry) -> Maybe(rl.Texture2D) {
 	if t, ok := c.thumbs[e.path]; ok {
-		touch_thumb_order(c, e.path) // LRU: hit = most-recently-used
+		c.thumb_hits[e.path] += 1 // 03-03 Task 1: hit count drives eviction (min evicted first)
 		return t
 	}
 	return nil
@@ -404,10 +411,10 @@ thumb_worker_request :: proc(c: ^AppState, e: Entry) {
 }
 
 // thumb_worker_collect drains finished decodings ON THE MAIN THREAD: ok →
-// upload_rgba_texture (GL context lives here) + insert c.thumbs + append
-// thumb_order + evict_thumbs_beyond_cap; !ok → thumb_bad negative cache. The
-// thumb_pending flag clears either way, and each result's rgba is deleted
-// after upload (upload copies the pixels).
+// upload_rgba_texture (GL context lives here) + insert c.thumbs (+ thumb_hits
+// / thumb_seq bookkeeping) + evict_thumbs_beyond_cap; !ok → thumb_bad
+// negative cache. The thumb_pending flag clears either way, and each result's
+// rgba is deleted after upload (upload copies the pixels).
 thumb_worker_collect :: proc(c: ^AppState) {
 	// Swap the done list out under the lock, then process it lock-free.
 	// NOTE: swap — not snapshot+delete: in this Odin build delete() on a
@@ -424,14 +431,21 @@ thumb_worker_collect :: proc(c: ^AppState) {
 			tex := upload_rgba_texture(r.rgba, r.w, r.h)
 			delete(r.rgba)
 			if tex.id != 0 {
-				if c.thumbs == nil { c.thumbs = make(map[string]rl.Texture2D) }
 				if _, exists := c.thumbs[r.path]; !exists {
+					if c.thumbs == nil { c.thumbs = make(map[string]rl.Texture2D) }
+					if c.thumb_hits == nil { c.thumb_hits = make(map[string]int) }
+					if c.thumb_seq == nil { c.thumb_seq = make(map[string]int) }
 					c.thumbs[r.path] = tex
-					append(&c.thumb_order, r.path)
+					c.thumb_hits[r.path] = 0
+					c.thumb_seq[r.path] = thumb_insert_seq
+					thumb_insert_seq += 1
 					evict_thumbs_beyond_cap(c)
+				} else {
+					// Duplicate landing (evicted + re-requested before this frame):
+					// the texture is redundant — UNLOAD it. Dropping without
+					// rl.UnloadTexture leaked one GPU texture per duplicate cycle.
+					rl.UnloadTexture(tex)
 				}
-				// Duplicate landing (evicted + re-requested before this frame):
-				// the texture is redundant — drop it.
 			} else if tex.id == 0 {
 				// Upload failed (GL gone / bad buffer): negative-cache like a
 				// decode failure so it is not re-requested every frame.
@@ -460,35 +474,42 @@ thumb_pending_clear :: proc(path: string) {
 	thumb_pending = fresh
 }
 
-// touch_thumb_order moves path to the LRU back (most-recently-used end), so a
-// texture still being displayed is never the eviction candidate.
-touch_thumb_order :: proc(c: ^AppState, path: string) {
-	trimmed := make([dynamic]string, 0, THUMB_CACHE_CAP)
-	for p in c.thumb_order {
-		if p != path { append(&trimmed, p) }
-	}
-	delete(c.thumb_order)
-	append(&trimmed, path)
-	c.thumb_order = trimmed
-}
-
-// evict_thumbs_beyond_cap — FIFO/LRU eviction past THUMB_CACHE_CAP: the
-// least-recently-used texture is unloaded and dropped. (Odin maps have no
-// single-key delete, so the map is rebuilt without the evicted key —
-// eviction is rare and the map is small.)
+// evict_thumbs_beyond_cap — min-hit-count eviction past THUMB_CACHE_CAP: the
+// texture with the lowest hit count is unloaded and dropped (tie-break:
+// first inserted — thumb_seq). A texture still being displayed is hit every
+// frame through thumb_for, so it never sorts to the bottom. (Odin maps have
+// no single-key delete, so each map is rebuilt without the evicted key —
+// eviction is rare and the maps are bounded by the cap.)
 evict_thumbs_beyond_cap :: proc(c: ^AppState) {
-	for len(c.thumb_order) > THUMB_CACHE_CAP {
-		oldest := c.thumb_order[0]
-		if t, ok := c.thumbs[oldest]; ok { rl.UnloadTexture(t) }
+	for len(c.thumbs) > THUMB_CACHE_CAP {
+		best := ""
+		best_hits, best_seq := 0, 0
+		found := false
+		for k in c.thumbs {
+			hits := c.thumb_hits[k]
+			if !found || hits < best_hits || (hits == best_hits && c.thumb_seq[k] < best_seq) {
+				best, best_hits, best_seq, found = k, hits, c.thumb_seq[k], true
+			}
+		}
+		if !found { break } // nothing evictable — keep the cache as-is
+		if t, ok := c.thumbs[best]; ok { rl.UnloadTexture(t) }
 		fresh := make(map[string]rl.Texture2D, THUMB_CACHE_CAP)
 		for k, v in c.thumbs {
-			if k != oldest { fresh[k] = v }
+			if k != best { fresh[k] = v }
 		}
 		delete(c.thumbs)
 		c.thumbs = fresh
-		trimmed := make([dynamic]string, 0, THUMB_CACHE_CAP)
-		for i := 1; i < len(c.thumb_order); i += 1 { append(&trimmed, c.thumb_order[i]) }
-		delete(c.thumb_order)
-		c.thumb_order = trimmed
+		fh := make(map[string]int, THUMB_CACHE_CAP)
+		for k, v in c.thumb_hits {
+			if k != best { fh[k] = v }
+		}
+		delete(c.thumb_hits)
+		c.thumb_hits = fh
+		fs := make(map[string]int, THUMB_CACHE_CAP)
+		for k, v in c.thumb_seq {
+			if k != best { fs[k] = v }
+		}
+		delete(c.thumb_seq)
+		c.thumb_seq = fs
 	}
 }
