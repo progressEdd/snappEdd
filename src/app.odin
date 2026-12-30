@@ -308,9 +308,65 @@ handle_scrub_input :: proc(c: ^AppState) {
 	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
 		if rune(ch) == 's' || rune(ch) == 'S' { scrub_save_current(c) }
 	}
+	// --- transform + navigation key map (VFX-05, CONTEXT decision 12; 03-05
+	// Task 2) — AFTER the output-focus guard above, so typed characters never
+	// leak into transform shortcuts while the output field has focus. Each
+	// transform key goes through the same helpers as the transform bar:
+	// set_transform persists to ~/.local/state/snappEdd/transforms.tsv and
+	// invalidates scrub.textures.
+	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		switch rune(ch) {
+		case ',':
+			transform_rotate(c, -1) // rotate CCW, persists via set_transform
+		case '.':
+			transform_rotate(c, +1) // rotate CW
+		case 'm', 'M':
+			toggle_mirror(c)
+		case 'n', 'N':
+			toggle_flip(c)
+		}
+	}
+	if rl.IsKeyPressed(.J) { scrub_set_current(scrub.current_unique - 1) } // prev frame
+	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
+	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
+	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
 	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
 		c.view = .Gallery
 	}
+}
+
+// scrub_jump_clip (03-05 Task 2) — walk c.entries (filtered to .MP4) around
+// the current c.scrub_path by delta clips and raise the open through the
+// existing path (consume_open_request assigns c.scrub_path; ensure_scrub_clip
+// reinitializes on the change). Clamped at the ends — no wrap past the first
+// or last clip. Entries are name-sorted, so the MP4 subsequence keeps folder
+// order.
+scrub_jump_clip :: proc(c: ^AppState, delta: int) {
+	// Position of the current clip within the MP4-only subsequence (-1 = not found).
+	pos := -1
+	count := 0
+	for e in c.entries {
+		if e.kind != .MP4 { continue }
+		if e.path == c.scrub_path { pos = count }
+		count += 1
+	}
+	if pos < 0 || count == 0 { return } // current clip not in the folder list
+	target := pos + delta
+	if target < 0 { target = 0 }        // clamp — no wrap
+	if target >= count { target = count - 1 }
+	if target == pos { return }         // already at the end — nothing to do
+	// Walk to the target MP4 and raise the open request through the existing
+	// open path (consume_open_request assigns scrub_path + switches view).
+	target_path := ""
+	count2 := 0
+	for e in c.entries {
+		if e.kind != .MP4 { continue }
+		if count2 == target { target_path = e.path; break }
+		count2 += 1
+	}
+	if len(target_path) == 0 { return }
+	c.open_request = target_path
+	consume_open_request(c)
 }
 
 // ---------------------------------------------------------------------------
