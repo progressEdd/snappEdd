@@ -536,7 +536,7 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
 		ext := "JPG"
 		if ti.entry_kind == .MP4 { ext = "MP4" }
-		font := rl.GetFontDefault()
+		font := app_font
 		ext_c, cerr := strings.clone_to_cstring(ext)
 		if cerr == nil {
 			defer mem.free(rawptr(ext_c))
@@ -745,7 +745,7 @@ handle_prompt_input :: proc(c: ^AppState) {
 // BeginDrawing, so it actually reaches the screen.
 draw_prompt_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	rl.DrawRectangleRec(box, COLOR_TILE_BG)
-	font := rl.GetFontDefault()
+	font := app_font
 	path := c.prompt_path
 	if len(path) > 4000 { path = path[:4000] }
 	path_c, _ := strings.clone_to_cstring(path)

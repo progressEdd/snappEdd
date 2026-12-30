@@ -30,18 +30,27 @@ COLOR_TEXT       :: rl.Color{220, 220, 220, 255}
 // app_font — the ONE font for the whole app (VFX-02). Load order:
 //   1. $SNAPPEDD_FONT if set and loadable (override for testing)
 //   2. vendor/fonts/JetBrainsMono-Regular.ttf (vendored, the shipped path)
-//   3. rl.GetFontDefault() + stderr warning (degraded, logged)
+//   3. rl's default bitmap font + stderr warning (degraded, logged)
 app_font: rl.Font
 
 load_app_font :: proc() -> rl.Font {
+	// raylib 6.2's LoadFont silently returns the built-in default font on
+	// failure — a NON-ZERO texture id, indistinguishable by texture.id alone
+	// (scratch/fontprobe.odin evidence) — so each candidate path is
+	// pre-checked for existence; a missing file is the logged failure mode.
 	// core:os has no getenv in this Odin build; libc.getenv matches the
 	// existing SNAPPEDD_UI_SCALE pattern in detect_ui_scale above.
 	if s := libc.getenv("SNAPPEDD_FONT"); s != nil {
-		if f := rl.LoadFont(cstring(s)); f.texture.id != 0 { return f }
-		fmt.eprintf("snappEdd: SNAPPEDD_FONT=%s failed to load — falling back\n", string(s))
+		p := string(s)
+		if file_exists(p) {
+			if f := rl.LoadFont(cstring(s)); f.texture.id != 0 { return f }
+		}
+		fmt.eprintf("snappEdd: SNAPPEDD_FONT=%s failed to load — falling back\n", p)
 	}
-	if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
-	fmt.eprintln("snappEdd: vendored JetBrains Mono missing — GetFontDefault fallback (text will render soft)")
+	if file_exists("vendor/fonts/JetBrainsMono-Regular.ttf") {
+		if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
+	}
+	fmt.eprintln("snappEdd: vendored JetBrains Mono missing — default-font fallback (text will render soft)")
 	return rl.GetFontDefault()
 }
 
@@ -103,11 +112,12 @@ copy_to_cstring :: proc "contextless" (text: clay.StringSlice, buffer: []c.char)
 	buffer[count] = 0
 }
 
-// Text measurement for Clay, backed by raylib's default font.
+// Text measurement for Clay, backed by the app font (app_font — VFX-02:
+// Clay measures and draws with the SAME font or layout widths drift).
 measure_text :: proc "c" (text: clay.StringSlice, config: ^clay.TextElementConfig, user_data: rawptr) -> clay.Dimensions {
 	buffer: [4096]c.char
 	copy_to_cstring(text, buffer[:])
-	size := rl.MeasureTextEx(rl.GetFontDefault(), cstring(&buffer[0]), f32(config.fontSize), f32(config.letterSpacing))
+	size := rl.MeasureTextEx(app_font, cstring(&buffer[0]), f32(config.fontSize), f32(config.letterSpacing))
 	return {width = size.x, height = size.y}
 }
 
@@ -149,7 +159,7 @@ clay_to_rl_color :: proc(color: clay.Color) -> rl.Color {
 // thumbnails, filmstrip borders, selection outlines, and the slider knob so
 // scissor state and payload travel together in one walk.
 draw_clay_commands :: proc(st: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
-	font := rl.GetFontDefault()
+	font := app_font
 	for i := i32(0); i < commands.length; i += 1 {
 		command := commands.internalArray[i]
 		bounds := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
