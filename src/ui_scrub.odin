@@ -15,6 +15,7 @@ package app
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import rl "vendor:raylib"
@@ -59,6 +60,12 @@ scrub_outbox_payload  : ScrubPayload = {magic = SCRUB_PAYLOAD_MAGIC, slot = -2, 
 // emission so the rawptrs handed to Clay stay valid through draw + pointer.
 strip_payloads: [dynamic]ScrubPayload
 
+// Per-slot tilt labels (03-01 Task 2): "−14°" / "+3°" / "—" (99 sentinel).
+// Formatted ONCE per unique slot in ensure_scrub_clip — Clay's measure cache
+// holds string pointers, so a fresh fmt.aprintf every frame would dangle
+// (same discipline as scrub_status_text).
+strip_tilt_labels: [dynamic]string
+
 // ---------------------------------------------------------------------------
 // Scrub session state (owned here; app.odin's input map mutates it)
 // ---------------------------------------------------------------------------
@@ -69,6 +76,7 @@ ScrubSession :: struct {
 	strip:       []Frame, // preview strip — borrowed from the PreviewCache
 	uniques:     []int,       // unique frame indices into strip
 	badges:      map[int]bool, // clip frame index → badged (level frames)
+	tilts:       map[int]f32, // clip frame index → horizon tilt (degrees)
 	textures:    map[int]rl.Texture2D, // unique slot → uploaded thumb
 	current_unique: int,      // index into uniques
 	strip_scroll_x: f32,      // app-owned filmstrip scroll (px from content left)
@@ -115,6 +123,8 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.initialized = true
 	scrub.uniques = nil
 	scrub.badges = nil
+	scrub.tilts = nil
+	delete(strip_tilt_labels) // no stale labels from the previous clip
 	scrub.current_unique = 0
 	scrub.strip_scroll_x = 0
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
@@ -131,6 +141,18 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.strip = strip
 	scrub.uniques = unique_frame_indices(strip)
 	scrub.badges = level_badges(strip, scrub.uniques)
+	scrub.tilts = frame_tilts(strip, scrub.uniques)
+	// Tilt labels: one fmt.aprintf per unique slot, clip-change only (see
+	// strip_tilt_labels above).
+	strip_tilt_labels = make([dynamic]string, 0, len(scrub.uniques))
+	for slot := 0; slot < len(scrub.uniques); slot += 1 {
+		t := scrub.tilts[scrub.uniques[slot]]
+		if t == NO_HORIZON_TILT {
+			append(&strip_tilt_labels, "—")
+		} else {
+			append(&strip_tilt_labels, fmt.aprintf("%+.0f°", t))
+		}
+	}
 }
 
 // strip_texture uploads (once per unique slot) the RGBA texture for a
@@ -259,7 +281,6 @@ build_scrub :: proc(c: ^AppState) {
 			}) {
 				for slot := 0; slot < n_uniq; slot += 1 {
 					payload_ptr := rawptr(&strip_payloads[slot])
-					badged := strip_payloads[slot].badged
 					if clay.UI(clay.ID_LOCAL("strip_frame", u32(slot)))({
 						layout = {
 							sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W))), clay.SizingFixed(ui(f32(DOT_ROW_H + 2 + STRIP_TILE_H)))},
@@ -269,8 +290,11 @@ build_scrub :: proc(c: ^AppState) {
 						},
 						backgroundColor = clay_color(COLOR_TILE_BG),
 					}) {
-						// badge row — the accent dot sits top-right on badged
-						// tiles (SNAP-15); an empty row keeps tiles aligned.
+						// badge row — tilt label on EVERY tile (03-01 Task 2):
+						// accent when the frame counts as level
+						// (|tilt| ≤ LEVEL_BADGE_TILT_DEG), dim otherwise.
+						// Labels come from strip_tilt_labels (rebuilt only on
+						// clip change — Clay's measure cache holds pointers).
 						if clay.UI(clay.ID_LOCAL("badge_row"))({
 							layout = {
 								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(ui(f32(DOT_ROW_H)))},
@@ -278,12 +302,13 @@ build_scrub :: proc(c: ^AppState) {
 								padding = {right = u16(ui(4))},
 							},
 						}) {
-							if badged {
-								if clay.UI(clay.ID_LOCAL("badge_dot"))({
-									layout = {sizing = {clay.SizingFixed(ui(8)), clay.SizingFixed(ui(8))}},
-									backgroundColor = clay_color(COLOR_ACCENT),
-								}) {}
+							label := ""
+							if slot < len(strip_tilt_labels) { label = strip_tilt_labels[slot] }
+							col := COLOR_TEXT_DIM
+							if math.abs(scrub.tilts[scrub.uniques[slot]]) <= LEVEL_BADGE_TILT_DEG {
+								col = COLOR_ACCENT
 							}
+							clay.TextDynamic(label, {textColor = clay_color(col), fontSize = u16(ui(12)), wrapMode = .None})
 						}
 						if clay.UI(clay.ID_LOCAL("strip_thumb"))({
 							layout = {sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W - 4))), clay.SizingFixed(ui(f32(STRIP_TILE_H)))}},

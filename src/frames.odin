@@ -273,3 +273,11 @@ level_badges :: proc(frames: []Frame, uniq: []int) -> map[int]bool {
 	delete(cands)
 	return badges
 }
+
+// frame_tilts — horizon tilt in degrees for every KEPT frame (clip frame
+// index → tilt; 99 = NO_HORIZON_TILT). Extends the badge to all uniques.
+frame_tilts :: proc(frames: []Frame, uniq: []int) -> map[int]f32 {
+	tilts := make(map[int]f32)
+	for fi in uniq { tilts[fi] = horizon_tilt(frames[fi]) }
+	return tilts
+}
