@@ -173,8 +173,9 @@ set_transform :: proc(path: string, t: ClipTransform) {
 
 	// Invalidation signal: the filmstrip textures were baked from the
 	// untransformed strip — drop them so the next frame re-renders
-	// transformed. (03-04 Task 2 wires invalidate_scrub_textures in
-	// ui_scrub.odin; 03-05 Task 1 rides the same path.)
+	// transformed (ui_scrub.odin's invalidate_scrub_textures; the 03-05
+	// control bar rides this same path).
+	invalidate_scrub_textures()
 }
 
 // transforms_write_all — rewrite the whole TSV from `transforms` +
@@ -198,4 +199,71 @@ transforms_write_all :: proc() {
 b2i :: proc(b: bool) -> int {
 	if b { return 1 }
 	return 0
+}
+
+// ---------------------------------------------------------------------------
+// Pixel transform (03-04 Task 2) — applied at render time (filmstrip) and
+// baked into pixels at save; one order everywhere so the two never disagree.
+// ---------------------------------------------------------------------------
+
+// transform_frame_rgb — single deterministic order: rotate CW^k, then
+// mirror, then flip. One order everywhere (render AND save) so the filmstrip
+// and the saved JPEG never disagree. Returns a new buffer; caller owns it.
+//
+// src may be RGB24 (3 bytes/px — the save path's decode output) or RGBA32
+// (4 bytes/px — the render path's scale_box output); the channel count is
+// inferred from len(src)/(w*h) and mirrored in the output, so the same proc
+// serves both application points. k=1 → (w,h)→(h,w); k=2 → (w,h); k=3 →
+// (h,w). mirror: x → w-1-x; flip: y → h-1-y. Applied in the fixed order.
+transform_frame_rgb :: proc(src: []u8, w, h: int, t: ClipTransform) -> (rgba_out: []u8, ow, oh: int) {
+	if w <= 0 || h <= 0 || len(src) == 0 { return nil, 0, 0 }
+	chans := len(src) / (w * h) // 3 (RGB24) or 4 (RGBA32)
+	if chans != 3 && chans != 4 { return nil, 0, 0 }
+
+	// Start from a copy — the caller keeps owning src.
+	cur := make([]u8, len(src))
+	copy(cur, src)
+	cw, ch := w, h
+
+	// 1. rotate CW^k — one deterministic quarter-turn step, applied k times.
+	k := ((t.rotate90 % 4) + 4) % 4
+	for i := 0; i < k; i += 1 {
+		// CW quarter turn: src(x,y) → dst(h-1-y, x); dst is (h, w).
+		next := make([]u8, ch*cw*chans)
+		for y := 0; y < ch; y += 1 {
+			for x := 0; x < cw; x += 1 {
+				si := (y*cw + x) * chans
+				di := (x*ch + (ch - 1 - y)) * chans
+				for c := 0; c < chans; c += 1 { next[di+c] = cur[si+c] }
+			}
+		}
+		cur = next
+		cw, ch = ch, cw
+	}
+
+	// 2. mirror — horizontal: x → cw-1-x (row-wise swap, in place).
+	if t.mirror {
+		for y := 0; y < ch; y += 1 {
+			for x := 0; x < cw/2; x += 1 {
+				a := (y*cw + x) * chans
+				b := (y*cw + (cw - 1 - x)) * chans
+				for c := 0; c < chans; c += 1 {
+					tmp := cur[a+c]; cur[a+c] = cur[b+c]; cur[b+c] = tmp
+				}
+			}
+		}
+	}
+
+	// 3. flip — vertical: y → ch-1-y (row swap, in place).
+	if t.flip {
+		for y := 0; y < ch/2; y += 1 {
+			ra := y * cw * chans
+			rb := (ch - 1 - y) * cw * chans
+			for i := 0; i < cw*chans; i += 1 {
+				tmp := cur[ra+i]; cur[ra+i] = cur[rb+i]; cur[rb+i] = tmp
+			}
+		}
+	}
+
+	return cur, cw, ch
 }

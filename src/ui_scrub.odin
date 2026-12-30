@@ -115,10 +115,7 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	if scrub.initialized && scrub.clip_path == c.scrub_path { return }
 
 	// Fresh clip: drop the previous clip's textures.
-	if scrub.textures != nil {
-		for _, t in scrub.textures { rl.UnloadTexture(t) }
-		scrub.textures = nil
-	}
+	invalidate_scrub_textures()
 	scrub.clip_path = c.scrub_path
 	scrub.initialized = true
 	scrub.uniques = nil
@@ -155,6 +152,18 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	}
 }
 
+// invalidate_scrub_textures — drop every cached strip texture (the same
+// teardown ensure_scrub_clip performs on clip change) so strip_texture
+// rebuilds from the (possibly transformed) strip on the next frame. Called
+// by set_transform (src/transforms.odin) on every transform edit — VFX-05
+// (03-04 Task 2): a transform change must re-render the filmstrip.
+invalidate_scrub_textures :: proc() {
+	if scrub.textures != nil {
+		for _, t in scrub.textures { rl.UnloadTexture(t) }
+		scrub.textures = nil
+	}
+}
+
 // strip_texture uploads (once per unique slot) the RGBA texture for a
 // unique frame from the cached strip. scale_box with dst_w == source width
 // is an identity box pass that converts RGB24 → RGBA32 (raylib's format).
@@ -164,6 +173,14 @@ strip_texture :: proc(slot: int) -> Maybe(rl.Texture2D) {
 	if t, ok := scrub.textures[slot]; ok { return t }
 	f := scrub.strip[scrub.uniques[slot]]
 	rgba, tw, th := scale_box(f.rgb, f.width, f.height, 3, f.width)
+	// VFX-05 (03-04 Task 2): apply the open clip's stored transform before
+	// upload — the filmstrip always shows the clip in its stored orientation
+	// (same fixed order as the save path: rotate CW^k → mirror → flip).
+	if t := transform_for(scrub.clip_path); !transform_is_identity(t) {
+		trgba, new_w, new_h := transform_frame_rgb(rgba, int(tw), int(th), t)
+		delete(rgba)
+		rgba, tw, th = trgba, i32(new_w), i32(new_h)
+	}
 	defer delete(rgba)
 	tex := upload_rgba_texture(rgba, tw, th)
 	if tex.id == 0 { return nil }
@@ -590,6 +607,19 @@ scrub_save_current :: proc(c: ^AppState) {
 	if derr != "" {
 		scrub.status_error = derr
 		return
+	}
+
+	// 3b. VFX-05 (03-04 Task 2): bake the clip's stored transform into the
+	// decoded pixels BEFORE the JPEG encode, so the saved file carries the
+	// orientation in its pixels. The lifted PANA APP1 is spliced as-is
+	// downstream with Orientation left at 1/absent — never bake pixels AND
+	// write a non-1 tag (that double-rotates; research set D finding 3).
+	if t := transform_for(scrub.clip_path); !transform_is_identity(t) {
+		trgb, new_w, new_h := transform_frame_rgb(frame.rgb, int(frame.width), int(frame.height), t)
+		delete(frame.rgb)
+		frame.rgb = trgb
+		frame.width = i32(new_w)
+		frame.height = i32(new_h)
 	}
 	defer delete(frame.rgb)
 
