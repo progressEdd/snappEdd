@@ -57,6 +57,11 @@ main :: proc() {
 	thumb_worker_start()
 	defer thumb_worker_stop()
 
+	// VFX-05 (03-04): per-clip transform state loads once at startup,
+	// before the first folder scan — the filmstrip and the save path orient
+	// frames from this map (the store lives outside the media files).
+	transforms_load()
+
 	// Initial state: folder prompt, pre-filled with the last-used folder.
 	state.view = .FolderPrompt
 	state.tile_w = ui(f32(ZOOM_DEFAULT))
