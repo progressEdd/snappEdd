@@ -162,9 +162,11 @@ AppState :: struct {
 	prompt_error: string, // last error shown on the prompt screen
 
 	// --- thumbnail cache (Task 2) ---
-	thumbs:     map[string]rl.Texture2D, // key: entry path
-	thumb_hits: map[string]int,           // path → hit count; eviction picks the min (03-03 Task 1)
-	thumb_bad:  map[string]bool,          // negative cache: decode already failed (placeholder tiles)
+	thumbs:           map[string]rl.Texture2D, // key: entry path
+	thumb_hits:       map[string]int,           // path → hit count; eviction picks the min (03-03 Task 1)
+	thumb_bad:        map[string]bool,          // negative cache: decode already failed (placeholder tiles)
+	thumb_emit_stamp: map[string]int,           // path → frame counter of the last frame that emitted it (03-03 Task 2)
+	frame_count:      int,                      // incremented once per frame in main (03-03 Task 2)
 }
 
 // thumb_for returns the cached thumbnail texture for entry e — CACHE-ONLY
@@ -471,14 +473,22 @@ thumb_pending_clear :: proc(path: string) {
 // per-hit order-array rebuild with a hit-count map scan). Ties break by path
 // order: Odin maps are unordered, so insertion order is not recoverable from
 // the hit-count map; a stable deterministic tie-break keeps eviction
-// repeatable. (Odin maps have no single-key delete, so the map is rebuilt
-// without the evicted key — eviction is rare and the map is small.)
+// repeatable.
+//
+// 03-03 Task 2 (VFX-03): emit-stamp protection — paths stamped with the
+// CURRENT frame counter are in the live emit set and are never eviction
+// candidates; when every candidate is emit-stamped, eviction stops at the
+// cap instead of evicting live tiles (the invariant the old FIFO head broke).
+// (Odin maps have no single-key delete, so the map is rebuilt without the
+// evicted key — eviction is rare and the map is small.)
 evict_thumbs_beyond_cap :: proc(c: ^AppState) {
 	for len(c.thumbs) > THUMB_CACHE_CAP {
 		victim := ""
 		victim_hits := 0
 		found := false
 		for k in c.thumbs {
+			// Emit-stamped this frame → live tile, never a candidate.
+			if c.thumb_emit_stamp != nil && c.thumb_emit_stamp[k] == c.frame_count { continue }
 			v := 0
 			if c.thumb_hits != nil {
 				if h, ok := c.thumb_hits[k]; ok { v = h }
@@ -487,7 +497,7 @@ evict_thumbs_beyond_cap :: proc(c: ^AppState) {
 				victim, victim_hits, found = k, v, true
 			}
 		}
-		if !found { break }
+		if !found { break } // every candidate emit-stamped — stop at the cap
 		if t, ok := c.thumbs[victim]; ok { rl.UnloadTexture(t) }
 		fresh := make(map[string]rl.Texture2D, THUMB_CACHE_CAP)
 		for k, v in c.thumbs {

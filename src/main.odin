@@ -81,6 +81,10 @@ main :: proc() {
 	shot_c := libc.getenv("SNAPPEDD_SHOT")
 	frame := 0
 	for !rl.WindowShouldClose() {
+		// 03-03 Task 2: one frame counter for the whole frame — build_gallery
+		// emit-stamps with it, evict_thumbs_beyond_cap reads it.
+		state.frame_count += 1
+
 		apply_window_size()
 
 		// 1. feed raylib mouse/keyboard state into Clay's hit-test grid

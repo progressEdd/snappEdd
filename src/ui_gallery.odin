@@ -200,9 +200,17 @@ build_gallery :: proc(c: ^AppState) {
 	first_row, last_row := 0, total_rows - 1
 	if total_rows > 0 && row_h > 0 {
 		scroll_y := c.grid_scroll_y
-		margin_rows := max(1, int(viewport_h/row_h))
 		first_vis := max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
 		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
+		margin_rows := max(1, int(viewport_h/row_h))
+		// Emit margin shrinks toward 1 row when the emit window would
+		// outgrow the thumb cache — a window bigger than the cache cannot
+		// be retained, so emit less rather than thrash (VFX-03, 03-03 Task 2).
+		for margin_rows > 1 {
+			emitted := (last_vis - first_vis + 1 + 2 * margin_rows) * cols
+			if emitted <= THUMB_CACHE_CAP { break }
+			margin_rows -= 1
+		}
 		first_row = max(0, first_vis - margin_rows)
 		last_row = min(total_rows - 1, last_vis + margin_rows)
 	}
@@ -221,6 +229,10 @@ build_gallery :: proc(c: ^AppState) {
 					kind = .Tile, index = idx,
 					entry_kind = c.entries[idx].kind, path = c.entries[idx].path,
 				})
+				// 03-03 Task 2: emit-stamp — this path is in the live emit set
+				// this frame, so evict_thumbs_beyond_cap never picks it (VFX-03).
+				if c.thumb_emit_stamp == nil { c.thumb_emit_stamp = make(map[string]int) }
+				c.thumb_emit_stamp[c.entries[idx].path] = c.frame_count
 				// 02-03: enqueue the miss for the decode worker (cache-only
 				// draw_tile shows a placeholder until thumb_worker_collect lands).
 				thumb_worker_request(c, c.entries[idx])
