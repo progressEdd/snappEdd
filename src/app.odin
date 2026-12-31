@@ -27,6 +27,33 @@ COLOR_BACKGROUND :: rl.Color{18, 18, 18, 255} // bg {18,18,18}
 COLOR_BAR        :: rl.Color{28, 28, 28, 255} // bars {28,28,28}
 COLOR_TEXT       :: rl.Color{220, 220, 220, 255}
 
+// app_font — the ONE font for the whole app (VFX-02). Load order:
+//   1. $SNAPPEDD_FONT if set and loadable (override for testing)
+//   2. vendor/fonts/JetBrainsMono-Regular.ttf (vendored, the shipped path)
+//   3. rl's default bitmap font + stderr warning (degraded, logged)
+app_font: rl.Font
+
+load_app_font :: proc() -> rl.Font {
+	// raylib 6.2's LoadFont silently returns the built-in default font on
+	// failure — a NON-ZERO texture id, indistinguishable by texture.id alone
+	// (scratch/fontprobe.odin evidence) — so each candidate path is
+	// pre-checked for existence; a missing file is the logged failure mode.
+	// core:os has no getenv in this Odin build; libc.getenv matches the
+	// existing SNAPPEDD_UI_SCALE pattern in detect_ui_scale above.
+	if s := libc.getenv("SNAPPEDD_FONT"); s != nil {
+		p := string(s)
+		if file_exists(p) {
+			if f := rl.LoadFont(cstring(s)); f.texture.id != 0 { return f }
+		}
+		fmt.eprintf("snappEdd: SNAPPEDD_FONT=%s failed to load — falling back\n", p)
+	}
+	if file_exists("vendor/fonts/JetBrainsMono-Regular.ttf") {
+		if f := rl.LoadFont("vendor/fonts/JetBrainsMono-Regular.ttf"); f.texture.id != 0 { return f }
+	}
+	fmt.eprintln("snappEdd: vendored JetBrains Mono missing — default-font fallback (text will render soft)")
+	return rl.GetFontDefault()
+}
+
 // --- DPI scaling (02-CONTEXT decisions 5/6: content-scale-aware, whole UI) ---
 ui_scale: f32 = 1.0
 
@@ -85,11 +112,12 @@ copy_to_cstring :: proc "contextless" (text: clay.StringSlice, buffer: []c.char)
 	buffer[count] = 0
 }
 
-// Text measurement for Clay, backed by raylib's default font.
+// Text measurement for Clay, backed by the app font (app_font — VFX-02:
+// Clay measures and draws with the SAME font or layout widths drift).
 measure_text :: proc "c" (text: clay.StringSlice, config: ^clay.TextElementConfig, user_data: rawptr) -> clay.Dimensions {
 	buffer: [4096]c.char
 	copy_to_cstring(text, buffer[:])
-	size := rl.MeasureTextEx(rl.GetFontDefault(), cstring(&buffer[0]), f32(config.fontSize), f32(config.letterSpacing))
+	size := rl.MeasureTextEx(app_font, cstring(&buffer[0]), f32(config.fontSize), f32(config.letterSpacing))
 	return {width = size.x, height = size.y}
 }
 
@@ -131,7 +159,7 @@ clay_to_rl_color :: proc(color: clay.Color) -> rl.Color {
 // thumbnails, filmstrip borders, selection outlines, and the slider knob so
 // scissor state and payload travel together in one walk.
 draw_clay_commands :: proc(st: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
-	font := rl.GetFontDefault()
+	font := app_font
 	for i := i32(0); i < commands.length; i += 1 {
 		command := commands.internalArray[i]
 		bounds := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
@@ -280,11 +308,48 @@ handle_scrub_input :: proc(c: ^AppState) {
 	if rl.IsKeyPressed(.RIGHT) { scrub_set_current(scrub.current_unique + 1) }
 	if rl.IsKeyPressed(.HOME) { scrub_set_current(0) }
 	if rl.IsKeyPressed(.END) { scrub_set_current(len(scrub.uniques) - 1) }
+	// --- transform + navigation key map (VFX-05, CONTEXT decision 12) ---
+	// ONE GetCharPressed drain serves both this map and the save `s` — raylib
+	// pops the char queue per call, so two consecutive loops would starve the
+	// second one (the plan's separate transform loop merged here for that
+	// reason; every key contract is unchanged).
 	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
-		if rune(ch) == 's' || rune(ch) == 'S' { scrub_save_current(c) }
+		switch rune(ch) {
+		case ',':
+			transform_rotate(c, -1) // rotate CCW, persists via set_transform
+		case '.':
+			transform_rotate(c, +1) // rotate CW
+		case 'm', 'M':
+			toggle_mirror(c)
+		case 'n', 'N':
+			toggle_flip(c)
+		case 's', 'S':
+			scrub_save_current(c) // existing save key (plan 01-05 Task 2)
+		}
+	}
+	if rl.IsKeyPressed(.J) { scrub_set_current(scrub.current_unique - 1) } // prev frame
+	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
+	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
+	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
+	// --- zoom key map (VFX-06, 03-06 Task 1): Ctrl+Plus / Ctrl+Minus ---
+	// Plus covers '=' (the US-layout '+' is Shift+'=') and the keypad '+';
+	// Minus covers '-' and the keypad '-'. Same clamps as every other zoom
+	// input (set_scrub_zoom: floor 1.0, native bound once fullres is loaded).
+	if rl.IsKeyDown(.LEFT_CONTROL) || rl.IsKeyDown(.RIGHT_CONTROL) {
+		if rl.IsKeyPressed(.EQUAL) || rl.IsKeyPressed(.KP_ADD) || rl.IsKeyPressed(.KP_EQUAL) {
+			set_scrub_zoom(scrub.zoom * 1.25)
+		}
+		if rl.IsKeyPressed(.MINUS) || rl.IsKeyPressed(.KP_SUBTRACT) {
+			set_scrub_zoom(scrub.zoom / 1.25)
+		}
 	}
 	if rl.IsKeyPressed(.ESCAPE) || rl.IsKeyPressed(.BACKSPACE) {
-		c.view = .Gallery
+		if scrub.zoom > 1.0 {
+			// Esc unwinds zoom before it leaves the view (decision 13).
+			unwind_scrub_zoom()
+		} else {
+			c.view = .Gallery
+		}
 	}
 }
 
@@ -299,6 +364,39 @@ consume_open_request :: proc(c: ^AppState) {
 		c.scrub_path = c.open_request
 		c.open_request = ""
 		c.view = .Scrub
+	}
+}
+
+// scrub_jump_clip (03-05 Task 2): move the open clip by `delta` MP4s through
+// c.entries (the folder scan, name-sorted), clamped at the ends — never wraps
+// past the first/last clip. The destination rides the existing open path:
+// open_request → consume_open_request (main loop, end of frame) sets
+// scrub_path; the next build_scrub re-initializes the session for the new
+// clip (ensure_scrub_clip keys on the path change).
+scrub_jump_clip :: proc(c: ^AppState, delta: int) {
+	// MP4-only walk over the folder's entries, in scan order.
+	mp4s: [dynamic]int
+	for e, idx in c.entries {
+		if e.kind == .MP4 { append(&mp4s, idx) }
+	}
+	defer delete(mp4s)
+	if len(mp4s) == 0 { return }
+
+	// Position of the current clip in that list (a miss — clip not from this
+	// scan — is a no-op).
+	pos := -1
+	for entry_idx, p in mp4s {
+		if c.entries[entry_idx].path == c.scrub_path { pos = p; break }
+	}
+	if pos < 0 { return }
+
+	pos += delta
+	if pos < 0 { pos = 0 }                  // clamp at the ends — no wrap
+	if pos >= len(mp4s) { pos = len(mp4s) - 1 }
+
+	target := c.entries[mp4s[pos]].path
+	if target != c.scrub_path {
+		c.open_request = target // consume_open_request applies it end-of-frame
 	}
 }
 

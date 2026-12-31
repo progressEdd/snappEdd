@@ -46,7 +46,9 @@ GRID_PAD     :: 10      // grid outer padding
 TILE_GAP     :: 8       // gap between tiles in a row
 TILE_ASPECT  :: 1.5     // 3:2 tiles — camera stills and GF9 clips both
 CAPTION_FONT :: 14      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px)
-CAPTION_H    :: 28      // caption block height (lineHeight 20 + gap 2 + pad 6)
+CAPTION_H    :: 26      // caption block height (lineHeight 20 + childGap 2 + pad 4) —
+                        // must match the tile's laid-out caption block or row_h drifts
+                        // from Clay's real row pitch and the scroll math overscrolls
 ZOOM_MIN     :: 96      // slider range (plan: 96–384 px tile width)
 ZOOM_MAX     :: 384
 ZOOM_DEFAULT :: 160
@@ -56,6 +58,7 @@ SLIDER_H     :: 18
 KNOB_W       :: 14
 FILM_BAND_H  :: 8       // ~8 px band (plan)
 SPROCKET_GAP :: 18      // perforation pitch along the band
+DATE_HEADER_H :: 30     // date header row height (ui-scaled at emit, like STATUS_H)
 
 // scaled zoom range seam — every clamp/step/slider mapping reads these
 zoom_min :: proc() -> f32 { return ui(f32(ZOOM_MIN)) }
@@ -123,7 +126,8 @@ clay_color :: proc(col: rl.Color) -> clay.Color {
 
 // grid_metrics resolves the whole grid layout from the current zoom + window
 // size: columns, total rows, row height, tile height, content height, and
-// the scroll viewport's size.
+// the scroll viewport's size. Content height includes the date-header
+// spacers (03-07): one DATE_HEADER_H block above every date group.
 grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, tile_h: f32, content_h: f32, viewport_h: f32) {
 	tile_h = c.tile_w / TILE_ASPECT
 	row_h = tile_h + ui(f32(CAPTION_H))
@@ -137,8 +141,40 @@ grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, t
 	} else {
 		total_rows = 0
 	}
-	content_h = ui(f32(GRID_PAD)) + f32(total_rows) * row_h
+	// Date-header spacers: one per date group (03-07). Direct scan of the
+	// date-change flags — rows are few relative to the emit window's cost.
+	total_headers := 0
+	for r := 0; r < total_rows; r += 1 {
+		if row_has_date_header(c, cols, r) { total_headers += 1 }
+	}
+	content_h = ui(f32(GRID_PAD)) + f32(total_rows)*row_h + f32(total_headers)*ui(f32(DATE_HEADER_H))
 	return
+}
+
+// row_has_date_header — a date header row is emitted above grid row `r`
+// iff r == 0 or the row's first entry's date differs from the previous
+// row's date (03-07). Entries are sorted date-then-name, so a date change
+// marks exactly the start of a new group.
+row_has_date_header :: proc(c: ^AppState, cols: int, r: int) -> bool {
+	if r == 0 { return true }
+	if r*cols >= len(c.entries) { return false }
+	return c.entries[r*cols].date != c.entries[(r-1)*cols].date
+}
+
+// grid_row_top — y of the top of row `r`'s group inside the grid container,
+// WITH the date-header spacers prepended (03-07): the row→y mapping is no
+// longer row*row_h because headers insert fixed-height blocks between
+// groups. A row that opens a date group has its own header counted, so the
+// returned y is the top of the group's header when there is one — scroll
+// consumers that target it land entries below their header.
+grid_row_top :: proc(c: ^AppState, r: int) -> f32 {
+	cols, _, row_h, _, _, _ := grid_metrics(c)
+	hdr_h := ui(f32(DATE_HEADER_H))
+	n_hdr := 0
+	for i := 0; i < r; i += 1 {
+		if i*cols < len(c.entries) && row_has_date_header(c, cols, i) { n_hdr += 1 }
+	}
+	return ui(f32(GRID_PAD)) + f32(r)*row_h + f32(n_hdr)*hdr_h
 }
 
 // Scroll state is app-owned (AppState.grid_scroll_y) and fed to Clay through
@@ -167,10 +203,16 @@ scroll_selection_into_view :: proc(c: ^AppState) {
 	if cols_n <= 0 { return }
 	_, _, row_h, _, _, viewport_h := grid_metrics(c)
 	row := c.selected_index / cols_n
-	tile_top := ui(f32(GRID_PAD)) + f32(row)*row_h
+	// grid_row_top includes the group header above the row, so scrolling up
+	// to it lands the entry below its own date header (03-07).
+	group_top := grid_row_top(c, row)
+	tile_top := group_top
+	if row_has_date_header(c, cols_n, row) {
+		tile_top += ui(f32(DATE_HEADER_H))
+	}
 	tile_bot := tile_top + row_h
 	scroll_y := c.grid_scroll_y
-	if tile_top < scroll_y { scroll_y = tile_top }
+	if group_top < scroll_y { scroll_y = group_top }
 	if tile_bot > scroll_y + viewport_h { scroll_y = tile_bot - viewport_h }
 	c.grid_scroll_y = clamp_scroll_y(c, scroll_y)
 }
@@ -190,7 +232,7 @@ grid_columns :: proc(c: ^AppState) -> int {
 // ---------------------------------------------------------------------------
 
 build_gallery :: proc(c: ^AppState) {
-	cols, total_rows, row_h, tile_h, _, viewport_h := grid_metrics(c)
+	cols, total_rows, row_h, tile_h, content_h, viewport_h := grid_metrics(c)
 	update_status_text(c)
 	n := len(c.entries)
 	// Zoom changes can shrink the content below the current scroll — clamp.
@@ -200,9 +242,17 @@ build_gallery :: proc(c: ^AppState) {
 	first_row, last_row := 0, total_rows - 1
 	if total_rows > 0 && row_h > 0 {
 		scroll_y := c.grid_scroll_y
-		margin_rows := max(1, int(viewport_h/row_h))
 		first_vis := max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
 		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
+		margin_rows := max(1, int(viewport_h/row_h))
+		// Emit margin shrinks toward 1 row when the emit window would
+		// outgrow the thumb cache — a window bigger than the cache cannot
+		// be retained, so emit less rather than thrash (VFX-03, 03-03 Task 2).
+		for margin_rows > 1 {
+			emitted := (last_vis - first_vis + 1 + 2 * margin_rows) * cols
+			if emitted <= thumb_cache_cap() { break }
+			margin_rows -= 1
+		}
 		first_row = max(0, first_vis - margin_rows)
 		last_row = min(total_rows - 1, last_vis + margin_rows)
 	}
@@ -221,6 +271,10 @@ build_gallery :: proc(c: ^AppState) {
 					kind = .Tile, index = idx,
 					entry_kind = c.entries[idx].kind, path = c.entries[idx].path,
 				})
+				// 03-03 Task 2: emit-stamp — this path is in the live emit set
+				// this frame, so evict_thumbs_beyond_cap never picks it (VFX-03).
+				if c.thumb_emit_stamp == nil { c.thumb_emit_stamp = make(map[string]int) }
+				c.thumb_emit_stamp[c.entries[idx].path] = c.frame_count
 				// 02-03: enqueue the miss for the decode worker (cache-only
 				// draw_tile shows a placeholder until thumb_worker_collect lands).
 				thumb_worker_request(c, c.entries[idx])
@@ -280,15 +334,39 @@ build_gallery :: proc(c: ^AppState) {
 					padding = {left = u16(ui(f32(GRID_PAD))), right = u16(ui(f32(GRID_PAD))), top = u16(ui(f32(GRID_PAD)))},
 				},
 			}) {
-				// Hidden rows above the window — fixed-height spacer keeps
-				// scroll geometry exact.
+				// Hidden rows + date headers above the window — fixed-height
+				// spacer keeps scroll geometry exact (03-07: the spacer spans
+				// hidden rows AND the header blocks interleaved with them).
+				hdr_h := ui(f32(DATE_HEADER_H))
 				if first_row > 0 {
+					spacer_top := grid_row_top(c, first_row) - ui(f32(GRID_PAD))
 					if clay.UI(clay.ID("grid_spacer_top"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(f32(first_row)*row_h)}},
+						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_top)}},
 					}) {}
 				}
+				headers_emitted := 0
 				for r := first_row; r <= last_row; r += 1 {
 					in_row := min(cols, n - r*cols)
+					// date_header — group label above the first row of each date
+					// group (03-07). Entries are sorted date-then-name, so a date
+					// change marks a new group; the label is that group's date.
+					if row_has_date_header(c, cols, r) {
+						headers_emitted += 1
+						if clay.UI(clay.ID("date_header", u32(r)))({
+							layout = {
+								sizing = {clay.SizingFixed(f32(rl.GetScreenWidth()) - 2*ui(f32(GRID_PAD))), clay.SizingFixed(hdr_h)},
+								padding = {left = u16(ui(10))},
+								childAlignment = {x = .Left, y = .Center},
+							},
+							backgroundColor = clay_color(COLOR_BAR),
+						}) {
+							clay.TextDynamic(c.entries[r*cols].date, {
+								textColor = clay_color(COLOR_TEXT),
+								fontSize = u16(ui(14)),
+								wrapMode = .None,
+							})
+						}
+					}
 					if clay.UI(clay.ID("grid_row", u32(r)))({
 						layout = {
 							sizing = {clay.SizingFit(), clay.SizingFit()},
@@ -331,11 +409,15 @@ build_gallery :: proc(c: ^AppState) {
 						}
 					}
 				}
-				// Hidden rows below the window.
-				bottom_hidden := total_rows - 1 - last_row
-				if bottom_hidden > 0 {
+				// Hidden rows + date headers below the window: everything the
+				// content height says exists but the emitted elements don't
+				// cover (03-07 — headers included).
+				spacer_bottom := content_h - ui(f32(GRID_PAD))
+				if first_row > 0 { spacer_bottom -= grid_row_top(c, first_row) - ui(f32(GRID_PAD)) }
+				spacer_bottom -= f32(headers_emitted)*hdr_h + f32(last_row - first_row + 1)*row_h
+				if spacer_bottom > 0 {
 					if clay.UI(clay.ID("grid_spacer_bottom"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(f32(bottom_hidden)*row_h)}},
+						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_bottom)}},
 					}) {}
 				}
 			}
@@ -536,7 +618,7 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
 		ext := "JPG"
 		if ti.entry_kind == .MP4 { ext = "MP4" }
-		font := rl.GetFontDefault()
+		font := app_font
 		ext_c, cerr := strings.clone_to_cstring(ext)
 		if cerr == nil {
 			defer mem.free(rawptr(ext_c))
@@ -745,7 +827,7 @@ handle_prompt_input :: proc(c: ^AppState) {
 // BeginDrawing, so it actually reaches the screen.
 draw_prompt_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	rl.DrawRectangleRec(box, COLOR_TILE_BG)
-	font := rl.GetFontDefault()
+	font := app_font
 	path := c.prompt_path
 	if len(path) > 4000 { path = path[:4000] }
 	path_c, _ := strings.clone_to_cstring(path)

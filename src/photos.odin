@@ -17,6 +17,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import rl "vendor:raylib"
 
 MediaKind :: enum { JPG, MP4, Other }
@@ -25,6 +26,7 @@ Entry :: struct {
 	name, path: string,
 	kind:       MediaKind,
 	size:       int,
+	date:       string, // "YYYY-MM-DD" — EXIF DateTimeOriginal, mtime fallback
 }
 
 // counts returns the still/clip tallies for the status bar's
@@ -44,8 +46,9 @@ counts :: proc(entries: []Entry) -> (images, videos: int) {
 }
 
 // scan_folder lists dir (no recursion), keeps only JPG + MP4 regular files
-// (Other excluded), and returns the entries sorted by name — so
-// P1020803.MP4 and P1020803_f0042.JPG sit near each other. Returns a
+// (Other excluded), stamps each entry's date (EXIF DateTimeOriginal first,
+// mtime fallback — 03-07), and returns the entries sorted date-then-name —
+// so P1020803.MP4 and P1020803_f0042.JPG sit near each other. Returns a
 // non-empty error string when the folder cannot be read; the caller keeps
 // the app running on a bad path (Task 4).
 scan_folder :: proc(dir: string) -> ([]Entry, string) {
@@ -66,7 +69,8 @@ scan_folder :: proc(dir: string) -> ([]Entry, string) {
 			return nil, "scan: path allocation failed"
 		}
 		name := strings.clone(fi.name, context.allocator)
-		_, aerr := append(&entries, Entry{name = name, path = joined, kind = kind, size = int(fi.size)})
+		date := entry_date_stamp(joined, kind, fi.modification_time)
+		_, aerr := append(&entries, Entry{name = name, path = joined, kind = kind, size = int(fi.size), date = date})
 		if aerr != nil {
 			delete(joined)
 			delete(name)
@@ -77,8 +81,81 @@ scan_folder :: proc(dir: string) -> ([]Entry, string) {
 	}
 	os.file_info_slice_delete(fis, context.allocator)
 
-	sort_entries_by_name(entries[:])
+	sort_entries_by_date_name(entries[:])
 	return entries[:], ""
+}
+
+// ---------------------------------------------------------------------------
+// Date stamping (03-07): EXIF DateTimeOriginal first, mtime fallback.
+// ---------------------------------------------------------------------------
+
+// entry_date_stamp — the entry's "YYYY-MM-DD" date. Bounded head read
+// (MP4 → MP4_HEAD_CAP → find_pana_app1; JPG → JPG_HEAD_CAP →
+// find_jpeg_app1), then the DateTimeOriginal walk; when EXIF yields nothing
+// (no APP1, no SubIFD date, unreadable file), the file's mtime carries the
+// date instead — no entry is ever skipped for missing metadata.
+entry_date_stamp :: proc(path: string, kind: MediaKind, mtime: time.Time) -> string {
+	cap_bytes := MP4_HEAD_CAP
+	find_app1 := find_pana_app1
+	if kind == .JPG {
+		cap_bytes = JPG_HEAD_CAP
+		find_app1 = find_jpeg_app1
+	}
+	head, err := read_head(path, cap_bytes)
+	if err == "" {
+		defer delete(head)
+		if app1 := find_app1(head); app1 != nil {
+			if d := parse_datetime_original(app1); d != nil {
+				return d.?
+			}
+		}
+	}
+	return mtime_to_date(mtime)
+}
+
+// mtime_to_date — seconds-since-epoch → days-since-epoch → "YYYY-MM-DD".
+// Floor division keeps pre-epoch mtimes on the right day.
+mtime_to_date :: proc(t: time.Time) -> string {
+	sec := time.time_to_unix(t)
+	z := sec / 86400
+	if sec < 0 && sec % 86400 != 0 { z -= 1 }
+	return days_to_date(z)
+}
+
+// days_to_date — Howard Hinnant's civil_from_days: days since the Unix epoch
+// (1970-01-01) → y/m/d in pure integer arithmetic (no libc time.h), then
+// zero-padded "YYYY-MM-DD". The returned string owns its bytes.
+days_to_date :: proc(z_in: i64) -> string {
+	z := z_in + 719468 // shift era origin to 0000-03-01 so year ≥ 0
+	era := z / 146097
+	if z < 0 && z % 146097 != 0 { era -= 1 }
+	doe := z - era*146097                      // day of era [0, 146096]
+	yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe / 4 - yoe / 100) // day of year [0, 365]
+	mp := (5*doy + 2) / 153                   // March-based month index
+	d := doy - (153*mp + 2) / 5 + 1
+	m := mp
+	if mp < 10 {
+		m = mp + 3
+	} else {
+		m = mp - 3
+	}
+	if m <= 2 { y += 1 }
+	// Zero-padded formatting without fmt width flags (not every Odin build
+	// pads with zeros): fixed 10-byte buffer, cloned into an owned string.
+	b: [10]u8
+	b[0] = u8('0' + (y/1000) % 10)
+	b[1] = u8('0' + (y/100) % 10)
+	b[2] = u8('0' + (y/10) % 10)
+	b[3] = u8('0' + y % 10)
+	b[4] = '-'
+	b[5] = u8('0' + m/10)
+	b[6] = u8('0' + m % 10)
+	b[7] = '-'
+	b[8] = u8('0' + d/10)
+	b[9] = u8('0' + d % 10)
+	return strings.clone(string(b[:]), context.allocator)
 }
 
 // ext_kind classifies by file extension, case-insensitively:
@@ -107,13 +184,17 @@ lower_ascii :: proc(c: u8) -> u8 {
 	return c
 }
 
-// sort_entries_by_name — insertion sort by byte order (n ≈ 1228, one-shot;
-// stable and dependency-free). Plain lexicographic order is what puts the
-// MP4 and its camera-extracted JPG neighbours together.
-sort_entries_by_name :: proc(entries: []Entry) {
+// sort_entries_by_date_name — insertion sort by (date, name) byte order
+// (n ≈ 1228, one-shot; stable and dependency-free). Date groups the grid;
+// the name tie-break keeps the MP4 and its camera-extracted JPG neighbours
+// adjacent within a date group.
+sort_entries_by_date_name :: proc(entries: []Entry) {
 	for i := 1; i < len(entries); i += 1 {
 		j := i
-		for j > 0 && strings.compare(entries[j-1].name, entries[j].name) > 0 {
+		for j > 0 {
+			lt := strings.compare(entries[j-1].date, entries[j].date)
+			if lt == 0 { lt = strings.compare(entries[j-1].name, entries[j].name) }
+			if lt <= 0 { break }
 			entries[j], entries[j-1] = entries[j-1], entries[j]
 			j -= 1
 		}
@@ -124,13 +205,21 @@ sort_entries_by_name :: proc(entries: []Entry) {
 // Thumbnails (01-04 Task 2)
 // ---------------------------------------------------------------------------
 
-// THUMB_W is the tile thumbnail width in px. Zoom scales the *tile* (Clay
-// element + drawn rect), never the decode — one 192 px decode serves every
-// zoom level.
-THUMB_W :: 192
+// thumb_decode_w — decode width in px = max tile draw width, so no tile ever
+// GPU-upscales past 1:1 at ZOOM_MAX. ui_scale is session-constant (detected
+// before Clay boots, src/main.odin), so the width never changes mid-session
+// and the path-only cache key stays safe.
+thumb_decode_w :: proc() -> int { return int(ui(f32(ZOOM_MAX))) } // ≈ 384 at scale 1
 
-// THUMB_CACHE_CAP bounds decoded-thumb memory: 256 × 192 × 128 × 4 B ≈ 25 MB.
-THUMB_CACHE_CAP :: 256
+// thumb_cache_cap — budget-based cache cap. ~192 MiB of RGBA32 textures at
+// 3:2 aspect: cap = budget / (W × 2W/3 × 4), clamped to [32, 512].
+thumb_cache_cap :: proc() -> int {
+	w := thumb_decode_w()
+	budget := 192 * 1024 * 1024
+	per_tex := w * (w * 2 / 3) * 4
+	n := budget / per_tex
+	return max(32, min(512, n))
+}
 
 View :: enum { FolderPrompt, Gallery, Scrub }
 
@@ -162,9 +251,11 @@ AppState :: struct {
 	prompt_error: string, // last error shown on the prompt screen
 
 	// --- thumbnail cache (Task 2) ---
-	thumbs:      map[string]rl.Texture2D, // key: entry path
-	thumb_order: [dynamic]string,          // LRU order; front = least-recently-used (evicted first)
-	thumb_bad:   map[string]bool,          // negative cache: decode already failed (placeholder tiles)
+	thumbs:           map[string]rl.Texture2D, // key: entry path
+	thumb_hits:       map[string]int,           // path → hit count; eviction picks the min (03-03 Task 1)
+	thumb_bad:        map[string]bool,          // negative cache: decode already failed (placeholder tiles)
+	thumb_emit_stamp: map[string]int,           // path → frame counter of the last frame that emitted it (03-03 Task 2)
+	frame_count:      int,                      // incremented once per frame in main (03-03 Task 2)
 }
 
 // thumb_for returns the cached thumbnail texture for entry e — CACHE-ONLY
@@ -178,7 +269,10 @@ AppState :: struct {
 // `Maybe(T)` — same semantics.)
 thumb_for :: proc(c: ^AppState, e: Entry) -> Maybe(rl.Texture2D) {
 	if t, ok := c.thumbs[e.path]; ok {
-		touch_thumb_order(c, e.path) // LRU: hit = most-recently-used
+		// 03-03 Task 1: hit-count bookkeeping replaces the LRU order-array
+		// rebuild — O(1) per hit instead of O(cap) string-appends.
+		if c.thumb_hits == nil { c.thumb_hits = make(map[string]int) }
+		c.thumb_hits[e.path] += 1
 		return t
 	}
 	return nil
@@ -205,8 +299,8 @@ decode_thumb :: proc(e: Entry) -> (rl.Texture2D, bool) {
 	return tex, tex.id != 0
 }
 
-// decode_thumb_rgba — decode + box-downscale to THUMB_W, NO texture upload:
-// the thumb worker's entry point (runs off the main thread; 02-03).
+// decode_thumb_rgba — decode + box-downscale to thumb_decode_w(), NO texture
+// upload: the thumb worker's entry point (runs off the main thread; 02-03).
 //
 // Threading notes (02-03 Task 2 pitfalls, honored here):
 //   - Allocations go through the ambient context — the worker loop runs
@@ -231,7 +325,7 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		mem.copy(rawptr(&buf[0]), data, n)
 		stbi_image_free(data)
 		defer delete(buf)
-		out, tw, th := scale_box(buf, iw, ih, 4, THUMB_W)
+		out, tw, th := scale_box(buf, iw, ih, 4, i32(thumb_decode_w()))
 		return out, tw, th, true
 	case .MP4:
 		// First frame at native res (01-02 decode module), then downscale.
@@ -239,7 +333,7 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		frame, err := decode_frame_full(e.path, 0)
 		if err != "" { return nil, 0, 0, false }
 		defer delete(frame.rgb)
-		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, THUMB_W)
+		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, i32(thumb_decode_w()))
 		return out, tw, th, true
 	case .Other:
 		return nil, 0, 0, false
@@ -308,7 +402,9 @@ upload_rgba_texture :: proc(rgba: []u8, w, h: i32) -> rl.Texture2D {
 // the render thread; the main thread only uploads finished RGBA buffers.
 // ---------------------------------------------------------------------------
 
-THUMB_WORKER_CAP :: 128 // bounded queue: one screen+margin of tiles, never more
+THUMB_WORKER_CAP :: 16 // in-flight RGBA buffers are NOT counted in the texture
+                       // budget — at W=384 each is ~384 KiB; 16 keeps the
+                       // transient backlog bounded (research set E risk)
 
 ThumbRequest :: struct { path: string, kind: MediaKind, } // path aliases c.entries (session-stable)
 ThumbResult  :: struct { path: string, ok: bool, rgba: []u8, w, h: i32, }
@@ -388,8 +484,8 @@ thumb_pending: map[string]bool
 
 // thumb_worker_request enqueues a cache miss for the worker: skipped when the
 // path is already cached, negatively cached, already pending, or when the
-// bounded queue is at THUMB_WORKER_CAP (one screen+margin of tiles — drops
-// are fine, the next frame re-requests what is still visible).
+// bounded queue is at THUMB_WORKER_CAP (drops are fine, the next frame
+// re-requests what is still visible).
 thumb_worker_request :: proc(c: ^AppState, e: Entry) {
 	if _, ok := c.thumbs[e.path]; ok { return } // cached
 	if c.thumb_bad != nil && e.path in c.thumb_bad { return } // negatively cached
@@ -404,8 +500,9 @@ thumb_worker_request :: proc(c: ^AppState, e: Entry) {
 }
 
 // thumb_worker_collect drains finished decodings ON THE MAIN THREAD: ok →
-// upload_rgba_texture (GL context lives here) + insert c.thumbs + append
-// thumb_order + evict_thumbs_beyond_cap; !ok → thumb_bad negative cache. The
+// upload_rgba_texture (GL context lives here) + insert c.thumbs +
+// evict_thumbs_beyond_cap (duplicate landings unload the redundant texture);
+// !ok → thumb_bad negative cache. The
 // thumb_pending flag clears either way, and each result's rgba is deleted
 // after upload (upload copies the pixels).
 thumb_worker_collect :: proc(c: ^AppState) {
@@ -424,14 +521,16 @@ thumb_worker_collect :: proc(c: ^AppState) {
 			tex := upload_rgba_texture(r.rgba, r.w, r.h)
 			delete(r.rgba)
 			if tex.id != 0 {
-				if c.thumbs == nil { c.thumbs = make(map[string]rl.Texture2D) }
 				if _, exists := c.thumbs[r.path]; !exists {
+					if c.thumbs == nil { c.thumbs = make(map[string]rl.Texture2D) }
 					c.thumbs[r.path] = tex
-					append(&c.thumb_order, r.path)
 					evict_thumbs_beyond_cap(c)
+				} else {
+					// Duplicate landing (evicted + re-requested before this frame):
+					// the texture is redundant — UNLOAD it. Dropping without
+					// rl.UnloadTexture leaked one GPU texture per duplicate cycle.
+					rl.UnloadTexture(tex)
 				}
-				// Duplicate landing (evicted + re-requested before this frame):
-				// the texture is redundant — drop it.
 			} else if tex.id == 0 {
 				// Upload failed (GL gone / bad buffer): negative-cache like a
 				// decode failure so it is not re-requested every frame.
@@ -460,35 +559,52 @@ thumb_pending_clear :: proc(path: string) {
 	thumb_pending = fresh
 }
 
-// touch_thumb_order moves path to the LRU back (most-recently-used end), so a
-// texture still being displayed is never the eviction candidate.
-touch_thumb_order :: proc(c: ^AppState, path: string) {
-	trimmed := make([dynamic]string, 0, THUMB_CACHE_CAP)
-	for p in c.thumb_order {
-		if p != path { append(&trimmed, p) }
-	}
-	delete(c.thumb_order)
-	append(&trimmed, path)
-	c.thumb_order = trimmed
-}
-
-// evict_thumbs_beyond_cap — FIFO/LRU eviction past THUMB_CACHE_CAP: the
-// least-recently-used texture is unloaded and dropped. (Odin maps have no
-// single-key delete, so the map is rebuilt without the evicted key —
-// eviction is rare and the map is small.)
+// evict_thumbs_beyond_cap — eviction past thumb_cache_cap(): the entry with
+// the LOWEST hit count is unloaded and dropped (03-03 Task 1 — replaces the
+// per-hit order-array rebuild with a hit-count map scan). Ties break by path
+// order: Odin maps are unordered, so insertion order is not recoverable from
+// the hit-count map; a stable deterministic tie-break keeps eviction
+// repeatable.
+//
+// 03-03 Task 2 (VFX-03): emit-stamp protection — paths stamped with the
+// CURRENT frame counter are in the live emit set and are never eviction
+// candidates; when every candidate is emit-stamped, eviction stops at the
+// cap instead of evicting live tiles (the invariant the old FIFO head broke).
+// (Odin maps have no single-key delete, so the map is rebuilt without the
+// evicted key — eviction is rare and the map is small.)
 evict_thumbs_beyond_cap :: proc(c: ^AppState) {
-	for len(c.thumb_order) > THUMB_CACHE_CAP {
-		oldest := c.thumb_order[0]
-		if t, ok := c.thumbs[oldest]; ok { rl.UnloadTexture(t) }
-		fresh := make(map[string]rl.Texture2D, THUMB_CACHE_CAP)
+	for len(c.thumbs) > thumb_cache_cap() {
+		victim := ""
+		victim_hits := 0
+		found := false
+		for k in c.thumbs {
+			// Emit-stamped this frame → live tile, never a candidate.
+			if c.thumb_emit_stamp != nil && c.thumb_emit_stamp[k] == c.frame_count { continue }
+			v := 0
+			if c.thumb_hits != nil {
+				if h, ok := c.thumb_hits[k]; ok { v = h }
+			}
+			if !found || v < victim_hits || (v == victim_hits && k < victim) {
+				victim, victim_hits, found = k, v, true
+			}
+		}
+		if !found { break } // every candidate emit-stamped — stop at the cap
+		if t, ok := c.thumbs[victim]; ok { rl.UnloadTexture(t) }
+		fresh := make(map[string]rl.Texture2D, thumb_cache_cap())
 		for k, v in c.thumbs {
-			if k != oldest { fresh[k] = v }
+			if k != victim { fresh[k] = v }
 		}
 		delete(c.thumbs)
 		c.thumbs = fresh
-		trimmed := make([dynamic]string, 0, THUMB_CACHE_CAP)
-		for i := 1; i < len(c.thumb_order); i += 1 { append(&trimmed, c.thumb_order[i]) }
-		delete(c.thumb_order)
-		c.thumb_order = trimmed
+		// Drop the evicted key's hit bookkeeping too (map rebuild — no
+		// single-key delete); a re-requested path starts its count fresh.
+		if c.thumb_hits != nil && victim in c.thumb_hits {
+			fh := make(map[string]int, thumb_cache_cap())
+			for k, v in c.thumb_hits {
+				if k != victim { fh[k] = v }
+			}
+			delete(c.thumb_hits)
+			c.thumb_hits = fh
+		}
 	}
 }

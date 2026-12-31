@@ -59,7 +59,155 @@ find_jpeg_app1 :: proc(jpeg: []u8) -> []u8 {
 	return jpeg[app1 : app1+2+l]
 }
 
+// ---------------------------------------------------------------------------
+// Date walk (03-07): EXIF DateTimeOriginal out of a lifted APP1 segment.
+// ---------------------------------------------------------------------------
+
+// parse_datetime_original — walk the TIFF block inside a lifted APP1:
+//   byte order ("II" little / "MM" big, from the first 2 bytes)
+//   → IFD0 entries → tag 0x8769 (ExifSubIFD offset, LONG)
+//   → SubIFD entries → tag 0x9003 (DateTimeOriginal, ASCII
+//     "YYYY:MM:DD HH:MM:SS\0")
+// Returns "YYYY-MM-DD" or nil when any step is missing/malformed. Bounds-
+// check every offset against the APP1 length — never trust the file.
+parse_datetime_original :: proc(app1: []u8) -> Maybe(string) {
+	// Skip the JPEG APP1 wrapper to reach the TIFF header: FFE1 marker +
+	// 2-byte segment length (counts itself), then "Exif\0\0". Accept a bare
+	// TIFF (no wrapper) too — the walk only depends on the header.
+	p := 0
+	if len(app1) >= 4 && app1[0] == 0xff && app1[1] == 0xe1 {
+		p = 4
+	}
+	if len(app1) >= p+6 && app1[p] == 'E' && app1[p+1] == 'x' && app1[p+2] == 'i' &&
+		app1[p+3] == 'f' && app1[p+4] == 0 && app1[p+5] == 0 {
+		p += 6
+	}
+	if p < 0 || p+8 > len(app1) { return nil }
+	t := app1[p:] // every offset below is TIFF-relative; the slice bounds
+	              // enforce "never past the APP1 buffer"
+	le := false
+	if t[0] == 'I' && t[1] == 'I' {
+		le = true
+	} else if t[0] == 'M' && t[1] == 'M' {
+		le = false
+	} else {
+		return nil
+	}
+
+	// IFD0 starts at the u32 offset stored at TIFF+4.
+	ifd0 := tiff_u32(t, 4, le)
+	if ifd0 < 0 { return nil }
+
+	// IFD0 → tag 0x8769 (ExifSubIFD pointer, type LONG(4), count 1).
+	sub_typ, sub_cnt, sub_val, _, found := ifd_find_tag(t, ifd0, le, TAG_EXIF_SUBIFD)
+	if !found || sub_typ != TIFF_TYPE_LONG || sub_cnt != 1 { return nil }
+
+	// SubIFD → tag 0x9003 (DateTimeOriginal, type ASCII(2)).
+	sub_ifd := sub_val
+	if sub_ifd < 0 { return nil }
+	dt_typ, dt_cnt, dt_val, dt_entry, found2 := ifd_find_tag(t, sub_ifd, le, TAG_DATETIME_ORIGINAL)
+	if !found2 || dt_typ != TIFF_TYPE_ASCII || dt_cnt < 1 { return nil }
+
+	// Resolve the ASCII value: count ≤ 4 lives inline in the 4-byte field
+	// (entry+8), otherwise dt_val is a TIFF-relative offset.
+	soff := dt_val
+	inline := dt_cnt <= 4
+	if inline { soff = dt_entry + 8 }
+	if soff < 0 || soff+dt_cnt > len(t) { return nil }
+	d := t[soff : soff+dt_cnt]
+
+	// Validate "YYYY:MM:DD HH:MM:SS" (first 19 chars; the 20th is the NUL):
+	// ':' at the date separators (4, 7) and time separators (13, 16), ' ' at
+	// 10, digits everywhere else.
+	if dt_cnt < 19 { return nil }
+	for i := 0; i < 19; i += 1 {
+		if i == 4 || i == 7 || i == 13 || i == 16 {
+			if d[i] != ':' { return nil }
+		} else if i == 10 {
+			if d[i] != ' ' { return nil }
+		} else if !(d[i] >= '0' && d[i] <= '9') {
+			return nil
+		}
+	}
+	// "YYYY-MM-DD" — fmt copies the date slices into a fresh string.
+	return fmt.aprintf("%s-%s-%s", string(d[0:4]), string(d[5:7]), string(d[8:10]))
+}
+
+// TIFF IFD tags walked by parse_datetime_original.
+TAG_EXIF_SUBIFD       :: 0x8769 // ExifSubIFD pointer (IFD0 → SubIFD)
+TAG_DATETIME_ORIGINAL :: 0x9003 // DateTimeOriginal "YYYY:MM:DD HH:MM:SS\0"
+
+// TIFF field types (only the two the date walk cares about).
+TIFF_TYPE_ASCII :: 2
+TIFF_TYPE_LONG  :: 4
+
+// Endian-aware TIFF field readers; -1 signals an out-of-bounds offset.
+tiff_u16 :: proc(t: []u8, off: int, le: bool) -> int {
+	if off < 0 || off+2 > len(t) { return -1 }
+	if le { return int(u16(t[off]) | u16(t[off+1]) << 8) }
+	return int(u16(t[off]) << 8 | u16(t[off+1]))
+}
+
+tiff_u32 :: proc(t: []u8, off: int, le: bool) -> int {
+	if off < 0 || off+4 > len(t) { return -1 }
+	if le {
+		return int(u32(t[off]) | u32(t[off+1]) << 8 | u32(t[off+2]) << 16 | u32(t[off+3]) << 24)
+	}
+	return int(u32(t[off]) << 24 | u32(t[off+1]) << 16 | u32(t[off+2]) << 8 | u32(t[off+3]))
+}
+
+// ifd_find_tag walks the IFD at t+ifd and returns the entry for `tag`:
+// field type, count, raw 4-byte value (inline value or offset), and the
+// entry's offset (for inline-field resolution). found=false when the IFD is
+// malformed or the tag is absent.
+ifd_find_tag :: proc(t: []u8, ifd: int, le: bool, tag: u16) -> (typ: u16, count, value, entry_off: int, found: bool) {
+	n := tiff_u16(t, ifd, le)
+	if n <= 0 { return }
+	for i := 0; i < n; i += 1 {
+		e := ifd + 2 + i*12
+		if e+12 > len(t) { break } // malformed / truncated — stop walking
+		tg := tiff_u16(t, e, le)
+		if tg < 0 { break }
+		if u16(tg) == tag {
+			return u16(tiff_u16(t, e+2, le)), tiff_u32(t, e+4, le), tiff_u32(t, e+8, le), e, true
+		}
+	}
+	return
+}
+
+// ---------------------------------------------------------------------------
+// Bounded head reads (03-07): the scan path never whole-file-reads.
+// ---------------------------------------------------------------------------
+
+MP4_HEAD_CAP :: 2 * 1024 * 1024 // PANA lives in moov/udta before mdat
+JPG_HEAD_CAP :: 256 * 1024      // camera JPEG APP1 is within the first 256 KiB
+
+// read_head returns at most `cap` leading bytes of path (fewer when the file
+// is smaller). Same error style as read_whole_file.
+read_head :: proc(path: string, cap: int) -> (data: []u8, err: string) {
+	f, oerr := os.open(path)
+	if oerr != nil { return nil, fmt.aprintf("exif: cannot open %s", path) }
+	defer os.close(f)
+	n, serr := os.file_size(f)
+	if serr != nil { return nil, fmt.aprintf("exif: cannot size %s", path) }
+	want := min(int(n), cap)
+	data = make([]u8, want)
+	got := 0
+	for got < want {
+		k, rerr := os.read(f, data[got:])
+		if rerr != nil {
+			delete(data)
+			return nil, fmt.aprintf("exif: cannot read %s", path)
+		}
+		if k == 0 { break } // short file raced the size probe — fine
+		got += k
+	}
+	return data[:got], ""
+}
+
 // Reads a whole file into memory. GF9 clips are a few MB; PANA ~131 KB.
+// NOTE (03-07): the gallery scan path must NOT use this — it uses read_head
+// (bounded) instead; this stays for the save/exifdump whole-file paths.
 read_whole_file :: proc(path: string) -> (data: []u8, err: string) {
 	f, oerr := os.open(path)
 	if oerr != nil do return nil, fmt.aprintf("exif: cannot open %s", path)

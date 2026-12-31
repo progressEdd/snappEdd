@@ -15,6 +15,7 @@ package app
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import rl "vendor:raylib"
@@ -59,6 +60,12 @@ scrub_outbox_payload  : ScrubPayload = {magic = SCRUB_PAYLOAD_MAGIC, slot = -2, 
 // emission so the rawptrs handed to Clay stay valid through draw + pointer.
 strip_payloads: [dynamic]ScrubPayload
 
+// Per-slot tilt labels (03-01 Task 2): "−14°" / "+3°" / "—" (99 sentinel).
+// Formatted ONCE per unique slot in ensure_scrub_clip — Clay's measure cache
+// holds string pointers, so a fresh fmt.aprintf every frame would dangle
+// (same discipline as scrub_status_text).
+strip_tilt_labels: [dynamic]string
+
 // ---------------------------------------------------------------------------
 // Scrub session state (owned here; app.odin's input map mutates it)
 // ---------------------------------------------------------------------------
@@ -69,6 +76,7 @@ ScrubSession :: struct {
 	strip:       []Frame, // preview strip — borrowed from the PreviewCache
 	uniques:     []int,       // unique frame indices into strip
 	badges:      map[int]bool, // clip frame index → badged (level frames)
+	tilts:       map[int]f32, // clip frame index → horizon tilt (degrees)
 	textures:    map[int]rl.Texture2D, // unique slot → uploaded thumb
 	current_unique: int,      // index into uniques
 	strip_scroll_x: f32,      // app-owned filmstrip scroll (px from content left)
@@ -76,6 +84,14 @@ ScrubSession :: struct {
 	output_focus:  bool,     // output field takes typed characters while focused
 	status_error:  string,   // last error (replaces the status line)
 	saved_name:    string,   // last saved basename ("· saved <name>" suffix)
+	// --- VFX-06 (03-06): in-place zoom/pan in the scrub view (decision 13) ---
+	zoom:        f32,      // 1.0 = fit-to-preview; > 1.0 while zoomed in
+	pan:         rl.Vector2, // pan offset in screen px (zoomed state)
+	fullres:     rl.Texture2D, // lazy full-res texture for the current frame (id 0 = none)
+	fullres_idx: int,    // clip frame index fullres belongs to (-1 = none)
+	pinch_dist:  f32,     // pinch gesture: last inter-point distance (≤ 0 = no gesture)
+	last_dw:     f32,     // last drawn zoomed-frame width (px) — the pan-clamp bound
+	last_dh:     f32,     // last drawn zoomed-frame height (px)
 }
 
 scrub: ScrubSession
@@ -107,16 +123,21 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	if scrub.initialized && scrub.clip_path == c.scrub_path { return }
 
 	// Fresh clip: drop the previous clip's textures.
-	if scrub.textures != nil {
-		for _, t in scrub.textures { rl.UnloadTexture(t) }
-		scrub.textures = nil
-	}
+	invalidate_scrub_textures()
 	scrub.clip_path = c.scrub_path
 	scrub.initialized = true
 	scrub.uniques = nil
 	scrub.badges = nil
+	scrub.tilts = nil
+	delete(strip_tilt_labels) // no stale labels from the previous clip
 	scrub.current_unique = 0
 	scrub.strip_scroll_x = 0
+	// VFX-06 (03-06 Task 1): a fresh clip starts at fit — zoom, pan, and the
+	// pinch gesture reset alongside the other session resets.
+	scrub.zoom = 1.0
+	scrub.pan = rl.Vector2{0, 0}
+	scrub.pinch_dist = 0
+	release_scrub_fullres() // clip change frees the lazy full-res slot (Task 2)
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
 	scrub.output_focus = false
 	scrub.status_error = ""
@@ -131,6 +152,33 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.strip = strip
 	scrub.uniques = unique_frame_indices(strip)
 	scrub.badges = level_badges(strip, scrub.uniques)
+	scrub.tilts = frame_tilts(strip, scrub.uniques)
+	// Tilt labels: one fmt.aprintf per unique slot, clip-change only (see
+	// strip_tilt_labels above).
+	strip_tilt_labels = make([dynamic]string, 0, len(scrub.uniques))
+	for slot := 0; slot < len(scrub.uniques); slot += 1 {
+		t := scrub.tilts[scrub.uniques[slot]]
+		if t == NO_HORIZON_TILT {
+			append(&strip_tilt_labels, "—")
+		} else {
+			append(&strip_tilt_labels, fmt.aprintf("%+.0f°", t))
+		}
+	}
+}
+
+// invalidate_scrub_textures — drop every cached strip texture (the same
+// teardown ensure_scrub_clip performs on clip change) so strip_texture
+// rebuilds from the (possibly transformed) strip on the next frame. Called
+// by set_transform (src/transforms.odin) on every transform edit — VFX-05
+// (03-04 Task 2): a transform change must re-render the filmstrip.
+// VFX-06 (03-06 Task 2): the lazy full-res slot invalidates on the same
+// signal — the zoom view must re-render from the transformed pixels too.
+invalidate_scrub_textures :: proc() {
+	if scrub.textures != nil {
+		for _, t in scrub.textures { rl.UnloadTexture(t) }
+		scrub.textures = nil
+	}
+	release_scrub_fullres()
 }
 
 // strip_texture uploads (once per unique slot) the RGBA texture for a
@@ -142,11 +190,132 @@ strip_texture :: proc(slot: int) -> Maybe(rl.Texture2D) {
 	if t, ok := scrub.textures[slot]; ok { return t }
 	f := scrub.strip[scrub.uniques[slot]]
 	rgba, tw, th := scale_box(f.rgb, f.width, f.height, 3, f.width)
+	// VFX-05 (03-04 Task 2): apply the open clip's stored transform before
+	// upload — the filmstrip always shows the clip in its stored orientation
+	// (same fixed order as the save path: rotate CW^k → mirror → flip).
+	if t := transform_for(scrub.clip_path); !transform_is_identity(t) {
+		trgba, new_w, new_h := transform_frame_rgb(rgba, int(tw), int(th), t)
+		delete(rgba)
+		rgba, tw, th = trgba, i32(new_w), i32(new_h)
+	}
 	defer delete(rgba)
 	tex := upload_rgba_texture(rgba, tw, th)
 	if tex.id == 0 { return nil }
 	scrub.textures[slot] = tex
 	return tex
+}
+
+// ---------------------------------------------------------------------------
+// Lazy full-res slot (VFX-06, 03-06 Task 2; research set E shape B): ONE
+// full-res texture (~31.2 MiB RGBA at native 3504×2336), served lazily on
+// zoom-in, unloaded on clip change and on zoom exit. Interactive frame
+// stepping stays on the 720 px strip — the slot never follows j/k steps.
+// ---------------------------------------------------------------------------
+
+// ensure_fullres — decode the current clip frame at native resolution
+// (decode_frame_full, src/decode.odin — from-clip-start with no seeking,
+// "< 1 s" per the in-repo comment; acceptable for the lazy zoom path, which
+// loads on zoom-in rather than per frame step), apply the clip transform
+// (transform_frame_rgb, 03-04 — same fixed order as the strip and the save
+// path), upload once. Returns the cached texture when fullres_idx already
+// matches the frame index.
+ensure_fullres :: proc(c: ^AppState) -> Maybe(rl.Texture2D) {
+	if len(scrub.uniques) == 0 { return nil }
+	idx := scrub.uniques[scrub.current_unique]
+	if scrub.fullres.id != 0 && scrub.fullres_idx == idx { return scrub.fullres }
+	// Slot occupied by another frame (or stale) — free it before decoding
+	// the replacement (the slot holds exactly one texture, ever).
+	release_scrub_fullres()
+	frame, derr := decode_frame_full(scrub.clip_path, cast(i32) idx)
+	if derr != "" { return nil }
+	defer delete(frame.rgb)
+	// scale_box with dst_w == source width is the identity box pass that
+	// converts RGB24 → RGBA32 (raylib's format) — the same move as
+	// strip_texture.
+	rgba, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, frame.width)
+	if t := transform_for(scrub.clip_path); !transform_is_identity(t) {
+		trgba, new_w, new_h := transform_frame_rgb(rgba, int(tw), int(th), t)
+		delete(rgba)
+		rgba, tw, th = trgba, i32(new_w), i32(new_h)
+	}
+	defer delete(rgba)
+	tex := upload_rgba_texture(rgba, tw, th)
+	if tex.id == 0 { return nil }
+	scrub.fullres = tex
+	scrub.fullres_idx = idx
+	return tex
+}
+
+// release_scrub_fullres — unload the single full-res slot (idempotent, id-0
+// safe) and reset the cache key. Unload lifecycle (03-06 Task 2): clip
+// change (ensure_scrub_clip), zoom exit (set_scrub_zoom when zoom returns to
+// ≤ 1.0; unwind_scrub_zoom on Esc), and transform change
+// (invalidate_scrub_textures — the same invalidation as scrub.textures).
+release_scrub_fullres :: proc() {
+	if scrub.fullres.id != 0 { rl.UnloadTexture(scrub.fullres) }
+	scrub.fullres = rl.Texture2D{}
+	scrub.fullres_idx = -1
+}
+
+// ---------------------------------------------------------------------------
+// Zoom/pan (VFX-06, 03-06 Task 1): in-place zoom inside the scrub view — no
+// new screen (CONTEXT decision 13). Inputs: Ctrl+wheel and two-finger pinch
+// and drag-pan (this file's pointer pass), Ctrl+Plus/Minus and the Esc
+// unwind (app.odin's handle_scrub_input). The gallery grid keeps its
+// tile-resize zoom — photo zoom triggers HERE, on selection (decision 7).
+// ---------------------------------------------------------------------------
+
+// scrub_preview_box — the preview-area rect, refreshed every pointer pass
+// from the preview_area custom element's bounding box. The zoom inputs and
+// drag-pan gate on it.
+scrub_preview_box: rl.Rectangle
+
+// pinch_active — a two-finger gesture is live INSIDE the preview area; while
+// true, drag-pan and filmstrip drag-scroll are suppressed mid-gesture.
+pinch_active: bool
+
+// set_scrub_zoom — one convergence point for every zoom input. Clamps ≥ 1.0
+// (fit is the floor); when the full-res slot is loaded, also clamps to the
+// native bound (1 screen px per texel — research set E: never magnify blur).
+// Snapping back to ≤ 1.0 resets pan and releases the zoom state (the zoom-exit
+// unload lifecycle — Task 2 unloads the texture here).
+set_scrub_zoom :: proc(z: f32) {
+	nz := z
+	if nz < 1.0 { nz = 1.0 }
+	if scrub.fullres.id != 0 && scrub_preview_box.width > 0 && scrub_preview_box.height > 0 {
+		sc := min(f32(scrub_preview_box.width)/f32(scrub.fullres.width), f32(scrub_preview_box.height)/f32(scrub.fullres.height))
+		// Native bound, never below fit: 1.0/sc screen px per texel.
+		if sc > 0 { nz = min(nz, max(1.0/sc, 1.0)) }
+	}
+	scrub.zoom = nz
+	if scrub.zoom <= 1.0 {
+		scrub.pan = rl.Vector2{0, 0}
+		release_scrub_fullres() // zoom exit frees the full-res slot (Task 2)
+	}
+}
+
+// unwind_scrub_zoom — Esc's first press: back to fit-to-preview with pan
+// zeroed; the filmstrip keeps browsing from here (decision 13: Esc unwinds
+// zoom before it leaves the view).
+unwind_scrub_zoom :: proc() {
+	scrub.zoom = 1.0
+	scrub.pan = rl.Vector2{0, 0}
+	release_scrub_fullres() // Esc zoom-exit frees the full-res slot (Task 2)
+}
+
+// clamp_scrub_pan — keeps the zoomed frame's edges from being dragged past
+// the preview area: pan is bounded by the frame's overflow past the area
+// (draw_scrub_preview writes the drawn size into last_dw/last_dh each frame);
+// a frame that fits the area has zero pan.
+clamp_scrub_pan :: proc() {
+	if scrub.zoom <= 1.0 {
+		scrub.pan = rl.Vector2{0, 0}
+		return
+	}
+	mx := max(0.0, (scrub.last_dw - scrub_preview_box.width) * 0.5)
+	my := max(0.0, (scrub.last_dh - scrub_preview_box.height) * 0.5)
+	scrub.pan.x = min(max(scrub.pan.x, -mx), mx)
+	scrub.pan.y = min(max(scrub.pan.y, -my), my)
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +409,57 @@ build_scrub :: proc(c: ^AppState) {
 			custom = {customData = rawptr(&scrub_preview_payload)},
 		}) {}
 
+		// --- scrub_transform_bar (VFX-05, CONTEXT decision 12): always-visible
+		// row between preview and filmstrip — rotate-left / rotate-right /
+		// mirror / flip. Same bar vocabulary as the save_button row: dark-theme
+		// Clay colors only, STATUS_H-scale chrome, COLOR_TILE_BG-family
+		// background. Mirror/flip carry COLOR_ACCENT while the clip's stored
+		// transform has the flag set; the rotate buttons are stateless (they
+		// step).
+		xform_t := transform_for(scrub.clip_path)
+		mir_bg := COLOR_BAR
+		if xform_t.mirror { mir_bg = COLOR_ACCENT }
+		mir_fg := COLOR_TEXT
+		if xform_t.mirror { mir_fg = COLOR_BACKGROUND }
+		flip_bg := COLOR_BAR
+		if xform_t.flip { flip_bg = COLOR_ACCENT }
+		flip_fg := COLOR_TEXT
+		if xform_t.flip { flip_fg = COLOR_BACKGROUND }
+		if clay.UI(clay.ID("scrub_transform_bar"))({
+			layout = {
+				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(STATUS_H)))},
+				childAlignment = {x = .Center, y = .Center},
+				childGap = u16(ui(10)),
+				padding = {left = u16(ui(10)), right = u16(ui(10))},
+			},
+			backgroundColor = clay_color(COLOR_TILE_BG),
+		}) {
+			if clay.UI(clay.ID("xform_rot_ccw"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(COLOR_BAR),
+			}) {
+				clay.TextStatic("ROT CCW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13))})
+			}
+			if clay.UI(clay.ID("xform_rot_cw"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(COLOR_BAR),
+			}) {
+				clay.TextStatic("ROT CW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13))})
+			}
+			if clay.UI(clay.ID("xform_mirror"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(mir_bg),
+			}) {
+				clay.TextStatic("MIRROR", {textColor = clay_color(mir_fg), fontSize = u16(ui(13))})
+			}
+			if clay.UI(clay.ID("xform_flip"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
+				backgroundColor = clay_color(flip_bg),
+			}) {
+				clay.TextStatic("FLIP", {textColor = clay_color(flip_fg), fontSize = u16(ui(13))})
+			}
+		}
+
 		// --- filmstrip_scroll: horizontal, app-owned scroll offset ---
 		if clay.UI(clay.ID("filmstrip_scroll"))({
 			layout = {
@@ -259,7 +479,6 @@ build_scrub :: proc(c: ^AppState) {
 			}) {
 				for slot := 0; slot < n_uniq; slot += 1 {
 					payload_ptr := rawptr(&strip_payloads[slot])
-					badged := strip_payloads[slot].badged
 					if clay.UI(clay.ID_LOCAL("strip_frame", u32(slot)))({
 						layout = {
 							sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W))), clay.SizingFixed(ui(f32(DOT_ROW_H + 2 + STRIP_TILE_H)))},
@@ -269,8 +488,11 @@ build_scrub :: proc(c: ^AppState) {
 						},
 						backgroundColor = clay_color(COLOR_TILE_BG),
 					}) {
-						// badge row — the accent dot sits top-right on badged
-						// tiles (SNAP-15); an empty row keeps tiles aligned.
+						// badge row — tilt label on EVERY tile (03-01 Task 2):
+						// accent when the frame counts as level
+						// (|tilt| ≤ LEVEL_BADGE_TILT_DEG), dim otherwise.
+						// Labels come from strip_tilt_labels (rebuilt only on
+						// clip change — Clay's measure cache holds pointers).
 						if clay.UI(clay.ID_LOCAL("badge_row"))({
 							layout = {
 								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(ui(f32(DOT_ROW_H)))},
@@ -278,12 +500,13 @@ build_scrub :: proc(c: ^AppState) {
 								padding = {right = u16(ui(4))},
 							},
 						}) {
-							if badged {
-								if clay.UI(clay.ID_LOCAL("badge_dot"))({
-									layout = {sizing = {clay.SizingFixed(ui(8)), clay.SizingFixed(ui(8))}},
-									backgroundColor = clay_color(COLOR_ACCENT),
-								}) {}
+							label := ""
+							if slot < len(strip_tilt_labels) { label = strip_tilt_labels[slot] }
+							col := COLOR_TEXT_DIM
+							if math.abs(scrub.tilts[scrub.uniques[slot]]) <= LEVEL_BADGE_TILT_DEG {
+								col = COLOR_ACCENT
 							}
+							clay.TextDynamic(label, {textColor = clay_color(col), fontSize = u16(ui(12)), wrapMode = .None})
 						}
 						if clay.UI(clay.ID_LOCAL("strip_thumb"))({
 							layout = {sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W - 4))), clay.SizingFixed(ui(f32(STRIP_TILE_H)))}},
@@ -308,6 +531,37 @@ build_scrub :: proc(c: ^AppState) {
 			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = u16(ui(14)), wrapMode = .None})
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Transform step helpers (03-05): the transform bar's buttons and the scrub
+// key map (app.odin) both converge here. Each helper reads the open clip's
+// stored transform, applies the step, persists via set_transform (write-
+// through to ~/.local/state/snappEdd/transforms.tsv), and invalidates
+// scrub.textures so the strip re-renders immediately (set_transform signals
+// the same teardown — the explicit call is idempotent and keeps the bar's
+// contract visible at the call site).
+// ---------------------------------------------------------------------------
+
+transform_rotate :: proc(c: ^AppState, dir: int) {
+	t := transform_for(scrub.clip_path)
+	t.rotate90 += dir // set_transform normalizes mod 4 (CW quarter turns)
+	set_transform(scrub.clip_path, t)
+	invalidate_scrub_textures()
+}
+
+toggle_mirror :: proc(c: ^AppState) {
+	t := transform_for(scrub.clip_path)
+	t.mirror = !t.mirror
+	set_transform(scrub.clip_path, t)
+	invalidate_scrub_textures()
+}
+
+toggle_flip :: proc(c: ^AppState) {
+	t := transform_for(scrub.clip_path)
+	t.flip = !t.flip
+	set_transform(scrub.clip_path, t)
+	invalidate_scrub_textures()
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +618,19 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 			if cmd.id == clay.ID("save_button").id && point_in_box(mouse, box) {
 				scrub_save_current(c)
 			}
+			// Transform bar (03-05 Task 1) — same id + point_in_box pattern.
+			if cmd.id == clay.ID("xform_rot_ccw").id && point_in_box(mouse, box) {
+				transform_rotate(c, -1) // CCW = rotate90 -= 1 (mod 4), persist + invalidate
+			}
+			if cmd.id == clay.ID("xform_rot_cw").id && point_in_box(mouse, box) {
+				transform_rotate(c, +1)
+			}
+			if cmd.id == clay.ID("xform_mirror").id && point_in_box(mouse, box) {
+				toggle_mirror(c)
+			}
+			if cmd.id == clay.ID("xform_flip").id && point_in_box(mouse, box) {
+				toggle_flip(c)
+			}
 		}
 	}
 
@@ -382,6 +649,65 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if clicked_outside { scrub.output_focus = false }
 	}
 
+	// --- VFX-06 zoom inputs (03-06 Task 1): preview-area rect, Ctrl+wheel,
+	// two-finger pinch, drag-pan. Runs before the filmstrip handling so a
+	// live pinch can suppress the strip's drag-scroll mid-gesture.
+	preview_box := rl.Rectangle{}
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.commandType != .Custom { continue }
+		payload_ptr := cmd.renderData.custom.customData
+		if payload_ptr == nil { continue }
+		if (^i32)(payload_ptr)^ != SCRUB_PAYLOAD_MAGIC { continue }
+		if (^ScrubPayload)(payload_ptr).slot == -1 {
+			preview_box = rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			break
+		}
+	}
+	scrub_preview_box = preview_box
+	in_preview := point_in_box(mouse, preview_box)
+
+	// Ctrl+wheel — wheel-down = zoom IN (research/context phrasing):
+	// zoom *= pow(1.25, -wheel.y), wheel.y = rl.GetMouseWheelMove().
+	if rl.IsKeyDown(.LEFT_CONTROL) && in_preview {
+		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
+			set_scrub_zoom(scrub.zoom * math.pow(1.25, -wheel))
+		}
+	}
+
+	// Two-point pinch (touch) — manual: track the inter-point distance and
+	// scale zoom by new_dist / prev_dist (prev rides in session state,
+	// scrub.pinch_dist). Inside the preview area the gesture suppresses
+	// drag-pan and filmstrip drag-scroll; outside it, nothing zooms.
+	if rl.GetTouchPointCount() >= 2 {
+		p0 := rl.GetTouchPosition(0)
+		p1 := rl.GetTouchPosition(1)
+		dx, dy := p1.x - p0.x, p1.y - p0.y
+		dist := math.sqrt(dx*dx + dy*dy)
+		if point_in_box(p0, preview_box) && point_in_box(p1, preview_box) {
+			pinch_active = true
+			if scrub.pinch_dist > 0 && dist > 0 {
+				set_scrub_zoom(scrub.zoom * dist / scrub.pinch_dist)
+			}
+			scrub.pinch_dist = dist
+		} else {
+			scrub.pinch_dist = 0
+		}
+	} else {
+		scrub.pinch_dist = 0 // gesture ended (or never two points)
+	}
+
+	// Drag-pan — while zoom > 1.0, a left-drag inside the preview area moves
+	// pan (screen px), clamped so the frame edges cannot be dragged past the
+	// preview area beyond fit (clamp_scrub_pan against the drawn size).
+	if scrub.zoom > 1.0 && !pinch_active && rl.IsMouseButtonDown(.LEFT) && in_preview {
+		if d := rl.GetMouseDelta(); d.x != 0 || d.y != 0 {
+			scrub.pan.x += d.x
+			scrub.pan.y += d.y
+			clamp_scrub_pan()
+		}
+	}
+
 	// Filmstrip drag-scroll + horizontal wheel (app-owned strip_scroll_x).
 	in_strip := false
 	for i := i32(0); i < commands.length; i += 1 {
@@ -396,7 +722,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if wheel := rl.GetMouseWheelMoveV(); wheel.x != 0 {
 			scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - wheel.x * ui(60))
 		}
-		if button_down {
+		if button_down && !pinch_active { // a live pinch suppresses strip drag-scroll
 			if d := rl.GetMouseDelta(); d.x != 0 {
 				scrub.strip_scroll_x = clamp_strip_scroll(scrub.strip_scroll_x - d.x)
 				drag_moved = true
@@ -433,7 +759,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	}
 	if rl.IsMouseButtonReleased(.LEFT) {
 		strip_dragging = false
-		if scrub_press_slot >= 0 && hovered_slot == scrub_press_slot && !drag_moved {
+		if scrub_press_slot >= 0 && hovered_slot == scrub_press_slot && !drag_moved && !pinch_active {
 			scrub_set_current(scrub_press_slot)
 		}
 		scrub_press_slot = -1
@@ -459,7 +785,7 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 	sp := (^ScrubPayload)(payload_ptr)
 	box := rl.Rectangle{command.boundingBox.x, command.boundingBox.y, command.boundingBox.width, command.boundingBox.height}
 	if sp.slot == -1 {
-		draw_scrub_preview(box)
+		draw_scrub_preview(c, box)
 	} else if sp.slot == -2 {
 		draw_scrub_output_box(c, box)
 	} else {
@@ -468,9 +794,47 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 }
 
 // draw_scrub_preview — the current unique frame, aspect-fit (letterboxed)
-// inside preview_area.
-draw_scrub_preview :: proc(box: rl.Rectangle) {
+// inside preview_area. While zoomed (VFX-06, 03-06 Task 2) the letterbox
+// path switches to the lazy full-res texture instead of the 720 px strip:
+// the frame is centered in preview_area plus pan, dest = fit-size × zoom,
+// and the effective scale is clamped so the draw never exceeds 1 screen px
+// per texel — beyond native resolution (research set E: fit draws ~924–1344
+// px from native 3504, so ≈2.6–3.8× before camera-limited pixelation) the
+// zoom clamps to the native bound instead of magnifying blur. The filmstrip
+// keeps drawing 720 px strip textures as today — the full-res slot is
+// zoom-view-only.
+draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
 	if len(scrub.uniques) == 0 { return }
+	if scrub.zoom > 1.0 {
+		if t := ensure_fullres(c); t != nil {
+			tex := t.?
+			sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+			if sc > 0 {
+				// Effective scale: fit × zoom, clamped to ≤ 1 screen px per
+				// texel (never below fit, never past the native bound).
+				eff := min(scrub.zoom, max(1.0/sc, 1.0))
+				scrub.last_dw = f32(tex.width) * sc * eff
+				scrub.last_dh = f32(tex.height) * sc * eff
+				clamp_scrub_pan() // pan clamps against the drawn frame edges
+				dw, dh := scrub.last_dw, scrub.last_dh
+				cx := box.x + box.width*0.5 + scrub.pan.x
+				cy := box.y + box.height*0.5 + scrub.pan.y
+				dst := rl.Rectangle{cx - dw*0.5, cy - dh*0.5, dw, dh}
+				src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+				// Scissored to preview_area — a zoomed frame must never bleed
+				// over the transform bar or filmstrip.
+				rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
+				rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+				rl.EndScissorMode()
+				return
+			}
+		} else {
+			// Full-res decode failed — unwind instead of retrying every frame;
+			// the status line carries the error ("save feedback = status line").
+			unwind_scrub_zoom()
+			scrub.status_error = fmt.aprintf("zoom: full-res decode failed (%s)", scrub_basename(scrub.clip_path))
+		}
+	}
 	t := strip_texture(scrub.current_unique)
 	if t == nil {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
@@ -512,7 +876,7 @@ draw_scrub_output_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	border := COLOR_BORDER_JPG
 	if scrub.output_focus { border = COLOR_ACCENT }
 	rl.DrawRectangleLinesEx(box, 1, border)
-	font := rl.GetFontDefault()
+	font := app_font
 	path := scrub.output_field
 	if len(path) > 2000 { path = path[:2000] }
 	path_c, _ := strings.clone_to_cstring(path)
@@ -565,6 +929,19 @@ scrub_save_current :: proc(c: ^AppState) {
 	if derr != "" {
 		scrub.status_error = derr
 		return
+	}
+
+	// 3b. VFX-05 (03-04 Task 2): bake the clip's stored transform into the
+	// decoded pixels BEFORE the JPEG encode, so the saved file carries the
+	// orientation in its pixels. The lifted PANA APP1 is spliced as-is
+	// downstream with Orientation left at 1/absent — never bake pixels AND
+	// write a non-1 tag (that double-rotates; research set D finding 3).
+	if t := transform_for(scrub.clip_path); !transform_is_identity(t) {
+		trgb, new_w, new_h := transform_frame_rgb(frame.rgb, int(frame.width), int(frame.height), t)
+		delete(frame.rgb)
+		frame.rgb = trgb
+		frame.width = i32(new_w)
+		frame.height = i32(new_h)
 	}
 	defer delete(frame.rgb)
 

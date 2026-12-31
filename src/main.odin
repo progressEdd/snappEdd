@@ -38,6 +38,11 @@ main :: proc() {
 	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
 
 	rl.InitWindow(1280, 800, "snappEdd")
+
+	// VFX-02: the ONE font for the whole app — must load after InitWindow,
+	// raylib font loading requires the GL context.
+	app_font = load_app_font()
+
 	rl.SetWindowMinSize(640, 400)
 	rl.SetTargetFPS(60)
 	defer rl.CloseWindow()
@@ -63,6 +68,10 @@ main :: proc() {
 	if last := load_prefs_last_folder(); last != "" {
 		state.prompt_path = last
 	}
+	// VFX-05 (03-04 Task 1): per-clip transform state loads once at startup,
+	// before the first folder scan — entries whose file went missing or whose
+	// size/mtime drifted are pruned here (src/transforms.odin).
+	transforms_load()
 	// Dev hook: explicit folder on the command line opens straight into the
 	// gallery (task verifies; the prompt remains the shipping path).
 	if len(os.args) > 1 {
@@ -76,6 +85,10 @@ main :: proc() {
 	shot_c := libc.getenv("SNAPPEDD_SHOT")
 	frame := 0
 	for !rl.WindowShouldClose() {
+		// 03-03 Task 2: one frame counter for the whole frame — build_gallery
+		// emit-stamps with it, evict_thumbs_beyond_cap reads it.
+		state.frame_count += 1
+
 		apply_window_size()
 
 		// 1. feed raylib mouse/keyboard state into Clay's hit-test grid

@@ -142,3 +142,7 @@ odin build src/cmd/exifdump -out:bin/exifdump -collection:vendor=vendor -collect
 # Saved-frame smoke harness (01-03 Task 4; also the 01-07 on-device check).
 # decode → PANA lift → encode/splice → name → write, one command.
 odin build src/cmd/savesmoke -out:bin/savesmoke -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
+
+# Dedupe/badge validation harness (01-05 Task 4; novelty-floor regression
+# check added by 03-01 Task 3).
+odin build src/cmd/framesmoke -out:bin/framesmoke -collection:vendor=vendor -collection:local=. -extra-linker-flags:"$FFMPEG_LINK_FLAGS"
