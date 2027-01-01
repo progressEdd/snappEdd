@@ -142,7 +142,7 @@ update_clay_pointer :: proc(position: rl.Vector2, pointer_down: bool) {
 // ui_gallery.odin.
 clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 	clay.BeginLayout()
-	switch c.view {
+	#partial switch c.view { // 04-12: .Home case lands with Task 2 (build_home)
 	case .Gallery:
 		build_gallery(c)
 	case .FolderPrompt:
@@ -235,6 +235,7 @@ open_folder :: proc(c: ^AppState, dir: string) -> string {
 	c.grid_scroll_y = 0 // fresh folder starts at the top
 	c.view = .Gallery
 	save_prefs_last_folder(dir) // last-used folder persists across restarts
+	push_recent_folder(dir) // 04-12: recents list (decision 22)
 	return ""
 }
 
@@ -291,7 +292,7 @@ handle_input :: proc(c: ^AppState) {
 		palette_input(c) // 04-11: palette owns all input while open
 		return
 	}
-	switch c.view {
+	#partial switch c.view { // 04-12: .Home case lands with Task 2 (handle_home_input)
 	case .FolderPrompt:
 		handle_prompt_input(c) // vim is inert while typing a path
 	case .Gallery:
@@ -382,6 +383,7 @@ handle_scrub_input :: proc(c: ^AppState) {
 consume_open_request :: proc(c: ^AppState) {
 	if c.open_request != "" {
 		c.scrub_path = c.open_request
+		push_recent_file(c.scrub_path) // 04-12: recent clips (decision 2)
 		c.open_request = ""
 		c.view = .Scrub
 	}

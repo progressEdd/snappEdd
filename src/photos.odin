@@ -221,7 +221,7 @@ thumb_cache_cap :: proc() -> int {
 	return max(32, min(512, n))
 }
 
-View :: enum { FolderPrompt, Gallery, Scrub }
+View :: enum { FolderPrompt, Gallery, Scrub, Home }
 
 // AppState is the app's whole mutable state: folder model, view stack,
 // zoom, folder-prompt text, and the thumbnail cache. The gallery UI
