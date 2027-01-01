@@ -36,6 +36,12 @@ DOT_ROW_H       :: 12
 OUT_FIELD_W     :: 340
 OUT_FIELD_H     :: 26
 
+// Bird's-eye navigator (04-09, decision 24) — corner thumbnail shown whenever
+// zoom > 1.0. Sized in ui-scaled px so it respects the 04-03 font/scale work.
+BIRD_EYE_W      :: 168 // ui-scaled thumbnail width
+BIRD_EYE_MARGIN :: 12  // gap from the preview area's bottom-right corner
+BIRD_EYE_ALPHA  :: 215 // panel background alpha (translucent, matches theme)
+
 // ---------------------------------------------------------------------------
 // Scrub payloads (custom elements → draw/pointer passes)
 // ---------------------------------------------------------------------------
@@ -786,6 +792,51 @@ draw_zoom_lens :: proc(tex: rl.Texture2D, box: rl.Rectangle, mouse: rl.Vector2, 
 	rl.DrawLineEx(rl.Vector2{lx, ly - 4}, rl.Vector2{lx, ly + 4}, 1, rl.Color{220, 220, 220, u8(160 * alpha)})
 }
 
+// draw_birdseye — corner navigator (04-09, decision 24): shown whenever
+// scrub.zoom > 1.0. Translucent panel + full-frame thumbnail + viewport
+// square in COLOR_ACCENT marking the visible region. Dragging the panel
+// pans (Task 3).
+draw_birdseye :: proc(box: rl.Rectangle) {
+	t := strip_texture(scrub.current_unique)
+	if t == nil { return }
+	tex := t.?
+
+	// Thumbnail geometry — bottom-right corner of the preview area.
+	tw := ui(f32(BIRD_EYE_W))
+	th := tw * f32(tex.height) / f32(tex.width)
+	tx := box.x + box.width - tw - ui(f32(BIRD_EYE_MARGIN))
+	ty := box.y + box.height - th - ui(f32(BIRD_EYE_MARGIN))
+	panel := rl.Rectangle{tx, ty, tw, th}
+
+	// Panel background (translucent dark) + full-frame thumbnail. The strip
+	// texture has the frame's aspect, so the letterbox is effectively exact.
+	rl.DrawRectangleRec(panel, rl.Color{18, 18, 18, u8(BIRD_EYE_ALPHA)})
+	sc := min(tw/f32(tex.width), th/f32(tex.height))
+	dw := f32(tex.width)*sc
+	dh := f32(tex.height)*sc
+	dst := rl.Rectangle{tx + (tw - dw)*0.5, ty + (th - dh)*0.5, dw, dh}
+	src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+	rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+
+	// Viewport square — the visible preview window mapped into the thumbnail.
+	// Frame top-left in screen coords (same formula as draw_zoom_lens).
+	if scrub.last_dw > 0 && scrub.last_dh > 0 {
+		fl := box.x + box.width*0.5 + scrub.pan.x - scrub.last_dw*0.5
+		ft := box.y + box.height*0.5 + scrub.pan.y - scrub.last_dh*0.5
+		vx0 := (box.x - fl) / scrub.last_dw * dw
+		vy0 := (box.y - ft) / scrub.last_dh * dh
+		vw := box.width / scrub.last_dw * dw
+		vh := box.height / scrub.last_dh * dh
+		// Clamp into the thumbnail rect.
+		vx0 = min(max(vx0, dst.x), dst.x + dw)
+		vy0 = min(max(vy0, dst.y), dst.y + dh)
+		vw = min(vw, dst.x + dw - vx0)
+		vh = min(vh, dst.y + dh - vy0)
+		rl.DrawRectangleLinesEx(rl.Rectangle{vx0, vy0, vw, vh}, ui(2), COLOR_ACCENT)
+	}
+	rl.DrawRectangleLinesEx(panel, 1, rl.Color{220, 220, 220, 90})
+}
+
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
 	if c.view != .Scrub { return }
 	mouse := rl.GetMousePosition()
@@ -1103,8 +1154,9 @@ draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
 				rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
 				rl.EndScissorMode()
 				// Zoom feedback (04-09): magnifier lens during the Ctrl+wheel
-				// gesture; bird's-eye navigator whenever zoomed in (Task 2).
+				// gesture; bird's-eye navigator whenever zoomed in.
 				draw_scrub_overlays(tex, box, rl.GetMousePosition())
+				draw_birdseye(box)
 				return
 			}
 		} else {
