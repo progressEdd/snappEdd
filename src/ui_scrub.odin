@@ -427,6 +427,20 @@ update_scrub_status :: proc() {
 	}
 }
 
+// Zoom-pill text (04-10, UIF-13): "NNN%" — percent of fit (scrub.zoom 1.0 =
+// 100%). Same Clay-string discipline as scrub_status_text: rebuilt only when
+// the value changes; previous string bounded-leaked by design. Text-only —
+// no icon glyph.
+zoom_pill_scrub_text: string
+
+update_zoom_pill_scrub_text :: proc() {
+	pct := int(math.round(scrub.zoom * 100.0))
+	fresh := fmt.aprintf("%d%%", pct)
+	if fresh != zoom_pill_scrub_text {
+		zoom_pill_scrub_text = fresh
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Element tree (names are the grep contract)
 // ---------------------------------------------------------------------------
@@ -434,6 +448,7 @@ update_scrub_status :: proc() {
 build_scrub :: proc(c: ^AppState) {
 	ensure_scrub_clip(c)
 	update_scrub_status()
+	update_zoom_pill_scrub_text()
 
 	// Tile payloads: fixed size before emission; pointers stay valid.
 	delete(strip_payloads)
@@ -625,6 +640,28 @@ build_scrub :: proc(c: ^AppState) {
 			col := COLOR_TEXT
 			if scrub.status_error != "" { col = COLOR_ERROR }
 			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = u16(ui(17)), wrapMode = .None})
+			// Zoom pill (04-10, UIF-13): grow spacer pushes it to the bar's
+			// right end. Dark text on the accent hover fill keeps contrast;
+			// idle is light text on COLOR_TILE_BG. Odin has no inline
+			// if-expression — the precompute pattern above carries the plan's
+			// values.
+			if clay.UI(clay.ID_LOCAL("pill_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+			pill_bg := COLOR_TILE_BG
+			pill_fg := COLOR_TEXT
+			if zoom_pill_scrub_hover {
+				pill_bg = COLOR_ACCENT
+				pill_fg = rl.Color{18, 18, 18, 255}
+			}
+			if clay.UI(clay.ID("zoom_pill"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(4)), right = u16(ui(4)), top = u16(ui(4)), bottom = u16(ui(4))}},
+				backgroundColor = clay_color(pill_bg),
+			}) {
+				clay.TextDynamic(zoom_pill_scrub_text, {
+					textColor = clay_color(pill_fg),
+					fontSize  = u16(ui(14)),
+					wrapMode  = .None,
+				})
+			}
 		}
 	}
 }
@@ -735,6 +772,10 @@ zoom_lens_alpha:    f32 = 0.0 // eased 0..1 — fades the lens in/out
 // Bird's-eye drag state (04-09, decision 24) — press inside the navigator
 // panel pans the main preview; the viewport square follows the cursor.
 birdseye_dragging: bool = false
+
+// Zoom-pill hover (04-10) — set by scrub_pointer_pass, read by the layout
+// next frame (one frame of lag, invisible).
+zoom_pill_scrub_hover: bool = false
 
 // draw_scrub_overlays — per-frame lens bookkeeping + the bird's-eye call
 // (Task 2). Called from draw_scrub_preview's zoom branch. `box` is the
@@ -867,6 +908,17 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	mouse := rl.GetMousePosition()
 	button_down := rl.IsMouseButtonDown(.LEFT)
 
+	// Zoom-pill hover (04-10).
+	zoom_pill_scrub_hover = false
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.id == clay.ID("zoom_pill").id {
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			if point_in_box(mouse, box) { zoom_pill_scrub_hover = true }
+			break
+		}
+	}
+
 	// Buttons hit-tested by element id (works in every view — same pattern
 	// as the gallery's open_button / pick_folder_btn).
 	if rl.IsMouseButtonReleased(.LEFT) {
@@ -875,6 +927,9 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
 			if cmd.id == clay.ID("save_button").id && point_in_box(mouse, box) {
 				scrub_save_current(c)
+			}
+			if cmd.id == clay.ID("zoom_pill").id && point_in_box(mouse, box) {
+				unwind_scrub_zoom() // UIF-13: reset to fit — same path Esc uses
 			}
 			// Transform bar (03-05 Task 1) — same id + point_in_box pattern.
 			if cmd.id == clay.ID("xform_rot_ccw").id && point_in_box(mouse, box) {
