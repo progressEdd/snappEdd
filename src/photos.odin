@@ -256,6 +256,7 @@ AppState :: struct {
 	thumb_bad:        map[string]bool,          // negative cache: decode already failed (placeholder tiles)
 	thumb_emit_stamp: map[string]int,           // path → frame counter of the last frame that emitted it (03-03 Task 2)
 	frame_count:      int,                      // incremented once per frame in main (03-03 Task 2)
+	quit: bool, // palette "quit" command (04-11) — main loop breaks on it; the vendored raylib bindings have no SetWindowShouldClose
 }
 
 // thumbs_dirty — set by set_transform (04-06): every cached gallery thumb

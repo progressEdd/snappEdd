@@ -106,6 +106,7 @@ main :: proc() {
 
 		// 2. keyboard input map (gallery / prompt / scrub)
 		handle_input(&state)
+		if state.quit { break } // 04-11: palette "quit"
 
 		// 3. clay layout for the current view
 		commands := clay_begin_frame(&state)
