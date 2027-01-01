@@ -35,7 +35,12 @@ main :: proc() {
 	// cast form `rl.ConfigFlags(rl.ConfigFlag.WINDOW_RESIZABLE)` and the member
 	// form `rl.ConfigFlags.WINDOW_RESIZABLE` — only the bit_set literal
 	// `{ .WINDOW_RESIZABLE }` compiles, so that is the spelling kept here.
-	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
+	// 04-03 (UIF-01, decision 19): WINDOW_HIGHDPI makes GLFW report the
+	// display's content scale through GetWindowScaleDPI() — without it the
+	// window is scale-agnostic and detect_ui_scale lands at 1.0 on HiDPI
+	// displays. Same bit_set-literal spelling rule as WINDOW_RESIZABLE
+	// (cast and member forms do not compile in this Odin build).
+	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE, .WINDOW_HIGHDPI })
 
 	rl.InitWindow(1280, 800, "snappEdd")
 
@@ -61,8 +66,13 @@ main :: proc() {
 	thumb_worker_start()
 	defer thumb_worker_stop()
 
-	// Initial state: folder prompt, pre-filled with the last-used folder.
-	state.view = .FolderPrompt
+	// Preview worker (04-02): whole-clip scrub decode off the render thread.
+	preview_worker_start()
+	defer preview_worker_stop()
+
+	// Initial state: home page (04-12, UIF-16 — decision 22), prompt_path still
+	// prefilled with the last-used folder for the typed-path picker.
+	state.view = .Home
 	state.tile_w = ui(f32(ZOOM_DEFAULT))
 	state.selected_index = -1
 	if last := load_prefs_last_folder(); last != "" {
@@ -97,9 +107,14 @@ main :: proc() {
 
 		// 2. keyboard input map (gallery / prompt / scrub)
 		handle_input(&state)
+		if state.quit { break } // 04-11: palette "quit"
 
 		// 3. clay layout for the current view
 		commands := clay_begin_frame(&state)
+
+		// 3b. overlay scrollbars (04-13): hover/drag/geometry solved BEFORE the
+		// pointer passes so their guards read fresh drag state on the press frame.
+		update_overlay_scrollbars(&state)
 
 		// 4. pointer pass: hover / click / slider drag / wheel + drag scroll
 		//    (needs this frame's render commands; mutates state the draw pass
@@ -111,12 +126,17 @@ main :: proc() {
 		//     thread (GL context lives here) into the LRU cache.
 		thumb_worker_collect(&state)
 
+		// 4c. drain finished preview-strip decodings (04-02): cache insert +
+		//     session init on the main thread.
+		preview_worker_collect(&state)
+
 		// 5. rl.BeginDrawing / clear dark background / draw clay commands
 		//    (custom payloads — thumbnails, filmstrip borders, selection,
 		//    slider knob — dispatch to the gallery overlay pass) / rl.EndDrawing
 		rl.BeginDrawing()
 		rl.ClearBackground(COLOR_BACKGROUND)
 		draw_clay_commands(&state, commands)
+		draw_overlay_scrollbars() // 04-13: overlay floats above content, below the shot
 		if shot_c != nil {
 			frame += 1
 			if frame >= 3 {
@@ -133,6 +153,7 @@ main :: proc() {
 				break
 			}
 		}
+		if palette_open { draw_palette(&state) } // 04-11: overlay on top of everything
 		rl.EndDrawing()
 
 		// 6. consume open requests raised by clicks / Enter (MP4 only).

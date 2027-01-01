@@ -76,6 +76,25 @@ will carry install instructions once the on-device smoke test passes.
 | Home / End | first / last entry |
 | Enter | open the selected clip (MP4 → scrub view) |
 | + / − | zoom tiles |
+| Esc | back to the home page |
+| j / k / h / l | selection moves — vim mode only (see below) |
+| gg / G | first / last entry — vim mode only |
+| w / b / e | jump between filename word groups — vim mode only |
+| Space | toggle vim mode (status-line confirmation) |
+| : | command palette (open-folder, save-frame, reset-zoom, quit) |
+
+Click the **zoom pill** (bottom bar, left of the slider) to reset zoom to
+default. The overlay scrollbar appears when the cursor reaches the right edge
+or while scrolling — drag it, or click the track to jump.
+
+### Home
+
+| Key / input | Action |
+| --- | --- |
+| ↑ / ↓ | move selection across recent folders + files |
+| Enter | open the selected folder / file |
+| wheel | scroll the recent list |
+| click | open a recent folder, recent file, or Places entry |
 
 ### Folder prompt
 
@@ -90,18 +109,47 @@ will carry install instructions once the on-device smoke test passes.
 | Key | Action |
 | --- | --- |
 | ← / → | step through unique frames |
+| j / k | previous / next unique frame (same as ← / →) |
+| h / l | previous / next clip in the folder |
+| u / i | previous / next level frame (blue-dot marked) |
 | Home / End | first / last unique frame |
+| , / . | rotate counter-clockwise / clockwise |
+| m | mirror |
+| n | flip |
 | s | save the current frame as `<source>_f<NNNN>.JPG` |
-| Esc / Backspace | back to the gallery |
+| Ctrl + wheel | zoom anchored at the cursor |
+| middle-drag | pan the zoomed frame (hand cursor) |
+| Shift + wheel | pan horizontally |
+| Ctrl + Plus / Ctrl + Minus | zoom (keyboard) |
+| Esc / Backspace | unwind zoom first, then back to the gallery |
+| gg / G | first / last unique frame — vim mode only |
+| Space | toggle vim mode |
+| : | command palette |
+
+Click the **zoom pill** (status bar, right end) to reset zoom to fit. A
+magnifier lens shows while Ctrl+wheel zooming; a bird's-eye navigator appears
+bottom-right whenever zoomed in — drag its viewport square to pan.
 
 In the save flow's output field, typing overrides the destination folder;
-Enter or Esc defocuses it.
+Enter or Esc defocuses it. Vim keys and `:` are suspended while it has focus.
+
+### Vim mode
+
+Space toggles vim mode app-wide (the status line confirms). It layers extra
+motions over the always-on keys: **gg** / **G** jump to first/last, and
+**w** / **b** / **e** jump between filename word groups (gallery). The `:`
+command palette (open-folder, save-frame, reset-zoom, quit) is available with
+or without vim mode. Destructive and insert-mode keys are deliberately
+unbound; the mode suspends inside text fields.
 
 ### Touch / mouse
 
 Tap a tile to select it (tap an MP4 to open it), drag to scroll the grid or
-the filmstrip, drag the slider to zoom, and tap the on-screen buttons
-(Open, Pick folder…, Save).
+the filmstrip, drag the slider to zoom, tap the on-screen buttons (Open, Pick
+folder…, Home, Save), and click the zoom pill to reset zoom. Ctrl+wheel zooms
+at the cursor, middle-drag pans, and Shift+wheel pans horizontally on pointer
+devices; touch gets tap, drag-scroll, and pinch-zoom. The overlay scrollbar on
+every vertical list reveals at the right edge and drags like a file explorer's.
 
 ## Third-party components & licenses
 

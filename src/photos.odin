@@ -221,7 +221,7 @@ thumb_cache_cap :: proc() -> int {
 	return max(32, min(512, n))
 }
 
-View :: enum { FolderPrompt, Gallery, Scrub }
+View :: enum { FolderPrompt, Gallery, Scrub, Home }
 
 // AppState is the app's whole mutable state: folder model, view stack,
 // zoom, folder-prompt text, and the thumbnail cache. The gallery UI
@@ -256,7 +256,14 @@ AppState :: struct {
 	thumb_bad:        map[string]bool,          // negative cache: decode already failed (placeholder tiles)
 	thumb_emit_stamp: map[string]int,           // path → frame counter of the last frame that emitted it (03-03 Task 2)
 	frame_count:      int,                      // incremented once per frame in main (03-03 Task 2)
+	quit: bool, // palette "quit" command (04-11) — main loop breaks on it; the vendored raylib bindings have no SetWindowShouldClose
 }
+
+// thumbs_dirty — set by set_transform (04-06): every cached gallery thumb
+// may hold pre-transform pixels; the gallery's next build_gallery clears the
+// thumb cache wholesale (a transform is a rare, user-driven event — a full
+// clear beats tracking which path changed).
+thumbs_dirty: bool = false
 
 // thumb_for returns the cached thumbnail texture for entry e — CACHE-ONLY
 // (02-03): decode now happens exclusively in the thumb worker
@@ -326,7 +333,13 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		stbi_image_free(data)
 		defer delete(buf)
 		out, tw, th := scale_box(buf, iw, ih, 4, i32(thumb_decode_w()))
-		return out, tw, th, true
+		// 04-06 (decision 26): EXIF orientation then user transform, at thumb
+		// resolution. The identity path returns `out` ALIASED — freeing it
+		// unconditionally would dangle the return, so delete only when a
+		// transform pass produced a fresh buffer.
+		out2, tw2, th2 := apply_display_transform(e.path, e.kind, out, tw, th)
+		if rawptr(&out2[0]) != rawptr(&out[0]) { delete(out) }
+		return out2, tw2, th2, true
 	case .MP4:
 		// First frame at native res (01-02 decode module), then downscale.
 		// Container open + h264 frame-0 decode dominate; measured ≈ 100–150 ms.
@@ -334,11 +347,38 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		if err != "" { return nil, 0, 0, false }
 		defer delete(frame.rgb)
 		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, i32(thumb_decode_w()))
-		return out, tw, th, true
+		// 04-06 (decision 26): see the .JPG arm — alias-safe delete.
+		out2, tw2, th2 := apply_display_transform(e.path, e.kind, out, tw, th)
+		if rawptr(&out2[0]) != rawptr(&out[0]) { delete(out) }
+		return out2, tw2, th2, true
 	case .Other:
 		return nil, 0, 0, false
 	}
 	return nil, 0, 0, false
+}
+
+// apply_display_transform — EXIF orientation then user transform, at thumb
+// resolution (04-06, decision 26 parity with the scrub view). Identity when
+// the file is upright and untransformed — the 99.9% path costs one map lookup
+// pair and nothing else. Input is RGBA32 (scale_box output); transform_frame_rgb
+// accepts 3 or 4 channels, so no conversion.
+apply_display_transform :: proc(path: string, kind: MediaKind, rgba: []u8, w, h: i32) -> ([]u8, i32, i32) {
+	orient := orientation_to_transform(entry_orientation(path, kind))
+	user := transform_for(path)
+	if transform_is_identity(orient) && transform_is_identity(user) { return rgba, w, h }
+	out := rgba
+	cur_w, cur_h := w, h
+	if !transform_is_identity(orient) {
+		// transform_frame_rgb returns int dims — narrow explicitly (Odin has
+		// no implicit int→i32 in multi-assign).
+		o2, ow, oh := transform_frame_rgb(out, int(cur_w), int(cur_h), orient)
+		out, cur_w, cur_h = o2, i32(ow), i32(oh)
+	}
+	if !transform_is_identity(user) {
+		o2, ow, oh := transform_frame_rgb(out, int(cur_w), int(cur_h), user)
+		out, cur_w, cur_h = o2, i32(ow), i32(oh)
+	}
+	return out, cur_w, cur_h
 }
 
 // scale_box box-downsamples src (src_w × src_h pixels, `channels` bytes each)
@@ -412,8 +452,9 @@ ThumbResult  :: struct { path: string, ok: bool, rgba: []u8, w, h: i32, }
 thumb_worker :: struct {
 	mutex:   sync.Mutex,
 	cond:    sync.Cond,
-	pending: [dynamic]ThumbRequest, // main → worker
-	done:    [dynamic]ThumbResult,  // worker → main
+	pending: [dynamic]ThumbRequest,      // main → worker: VISIBLE rows (drained first)
+	pending_ahead: [dynamic]ThumbRequest, // main → worker: look-ahead rows (04-05, drained when pending is empty)
+	done:    [dynamic]ThumbResult,        // worker → main
 	quit:    bool,
 	running: bool,
 }
@@ -429,13 +470,18 @@ tw_thread: ^thread.Thread
 thumb_worker_loop :: proc() {
 	sync.mutex_lock(&tw.mutex)
 	for !tw.quit {
-		for len(tw.pending) == 0 && !tw.quit { sync.cond_wait(&tw.cond, &tw.mutex) }
-		if tw.quit || len(tw.pending) == 0 { break }
-		req := tw.pending[0]
+		for len(tw.pending) == 0 && len(tw.pending_ahead) == 0 && !tw.quit { sync.cond_wait(&tw.cond, &tw.mutex) }
+		if tw.quit { break }
+		// Visible jobs first (04-05): look-ahead decodes only when nothing
+		// on screen is waiting.
+		seg := &tw.pending
+		if len(tw.pending) == 0 { seg = &tw.pending_ahead }
+		if len(seg^) == 0 { continue }
+		req := seg^[0]
 		// Manual front-removal (the evict_thumbs_beyond_cap pattern — Odin has
 		// no delete_remove_front): shift the slice down by one.
-		for i := 1; i < len(tw.pending); i += 1 { tw.pending[i-1] = tw.pending[i] }
-		resize(&tw.pending, len(tw.pending)-1)
+		for i := 1; i < len(seg^); i += 1 { seg^[i-1] = seg^[i] }
+		resize(seg, len(seg^)-1)
 		sync.mutex_unlock(&tw.mutex)
 		// Decode happens lock-free — the worker's own thread + context.
 		rgba, w, h, ok := decode_thumb_rgba(Entry{path = req.path, kind = req.kind})
@@ -475,29 +521,41 @@ thumb_worker_stop :: proc() {
 	}
 	delete(tw.done)
 	tw.done = {}
-	delete(tw.pending) // paths alias c.entries — nothing to free
+	delete(tw.pending)       // paths alias c.entries — nothing to free
 	tw.pending = {}
+	delete(tw.pending_ahead)
+	tw.pending_ahead = {}
 	tw.running = false
 }
 
 thumb_pending: map[string]bool
 
-// thumb_worker_request enqueues a cache miss for the worker: skipped when the
-// path is already cached, negatively cached, already pending, or when the
-// bounded queue is at THUMB_WORKER_CAP (drops are fine, the next frame
-// re-requests what is still visible).
-thumb_worker_request :: proc(c: ^AppState, e: Entry) {
-	if _, ok := c.thumbs[e.path]; ok { return } // cached
+// thumb_enqueue — shared body: dedup + bounded-queue check across BOTH
+// segments, then append to `seg`. The cap counts in-flight + queued jobs in
+// total (transient RGBA buffers are unbounded otherwise).
+thumb_enqueue :: proc(c: ^AppState, e: Entry, ahead: bool) {
+	if _, ok := c.thumbs[e.path]; ok { return }            // cached
 	if c.thumb_bad != nil && e.path in c.thumb_bad { return } // negatively cached
 	if thumb_pending != nil && e.path in thumb_pending { return } // already queued
-	if len(tw.pending) >= THUMB_WORKER_CAP { return } // bounded queue
+	if len(tw.pending) + len(tw.pending_ahead) >= THUMB_WORKER_CAP { return } // bounded
 	if thumb_pending == nil { thumb_pending = make(map[string]bool) }
 	thumb_pending[e.path] = true
 	sync.mutex_lock(&tw.mutex)
-	append(&tw.pending, ThumbRequest{path = e.path, kind = e.kind})
+	if ahead {
+		append(&tw.pending_ahead, ThumbRequest{path = e.path, kind = e.kind})
+	} else {
+		append(&tw.pending, ThumbRequest{path = e.path, kind = e.kind})
+	}
 	sync.cond_signal(&tw.cond)
 	sync.mutex_unlock(&tw.mutex)
 }
+
+// thumb_worker_request — visible-row miss: front segment of the queue (04-05).
+thumb_worker_request :: proc(c: ^AppState, e: Entry) { thumb_enqueue(c, e, false) }
+
+// thumb_worker_request_ahead — look-ahead-row miss: back segment; the worker
+// only drains it when no visible job is waiting (04-05, UIF-06).
+thumb_worker_request_ahead :: proc(c: ^AppState, e: Entry) { thumb_enqueue(c, e, true) }
 
 // thumb_worker_collect drains finished decodings ON THE MAIN THREAD: ok →
 // upload_rgba_texture (GL context lives here) + insert c.thumbs +

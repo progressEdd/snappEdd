@@ -19,6 +19,7 @@ package app
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import rl "vendor:raylib"
@@ -45,10 +46,8 @@ BOTTOM_BAR_H :: 34      // status + slider bar
 GRID_PAD     :: 10      // grid outer padding
 TILE_GAP     :: 8       // gap between tiles in a row
 TILE_ASPECT  :: 1.5     // 3:2 tiles — camera stills and GF9 clips both
-CAPTION_FONT :: 14      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px)
-CAPTION_H    :: 26      // caption block height (lineHeight 20 + childGap 2 + pad 4) —
-                        // must match the tile's laid-out caption block or row_h drifts
-                        // from Clay's real row pitch and the scroll math overscrolls
+CAPTION_FONT :: 17      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px) — 04-03 raise 14→17
+CAPTION_H    :: 32      // caption block height (lineHeight 24 + childGap 2 + pad 4 + 2 slack) — must match the tile's laid-out caption block or row_h drifts
 ZOOM_MIN     :: 96      // slider range (plan: 96–384 px tile width)
 ZOOM_MAX     :: 384
 ZOOM_DEFAULT :: 160
@@ -62,7 +61,15 @@ DATE_HEADER_H :: 30     // date header row height (ui-scaled at emit, like STATU
 
 // scaled zoom range seam — every clamp/step/slider mapping reads these
 zoom_min :: proc() -> f32 { return ui(f32(ZOOM_MIN)) }
-zoom_max :: proc() -> f32 { return ui(f32(ZOOM_MAX)) }
+// zoom_max — the deepest tile width: one tile fills the grid's content width
+// (single column — 04-07, decision 25). Window-resize-aware: consumers call
+// it live (slider_width, zoom_step, gallery_zoom_at all read it per event).
+// NOTE (accepted tradeoff): thumbs decode at thumb_decode_w() ≈ 384 px, so
+// deep zoom GPU-upscales — soft, but the structure (one huge tile) is what
+// decision 25 asks for; adaptive decode width is a deferred follow-up.
+zoom_max :: proc() -> f32 {
+	return f32(rl.GetScreenWidth()) - 2 * ui(f32(GRID_PAD))
+}
 
 // ---------------------------------------------------------------------------
 // Render-command payloads (Clay custom elements → raylib overlay pass)
@@ -102,16 +109,42 @@ press_index: int  = -1
 press_pos:   rl.Vector2
 slider_dragging: bool = false
 
+// grid_scroll_dir — +1 scrolling toward later rows (down), -1 toward earlier
+// rows (up); set from the sign of the delta every scroll applies (04-05).
+// The look-ahead emit window extends in this direction only (UIF-06).
+grid_scroll_dir: int = 1
+
 // Status-bar text, rebuilt only when the counts change (Clay's measure cache
 // holds string pointers — a fresh fmt.aprintf every frame would dangle).
 status_text: string
 
 update_status_text :: proc(c: ^AppState) {
-	fresh := fmt.aprintf("%d images, %d videos", c.image_count, c.video_count)
+	fresh := ""
+	if vim_msg_timer > 0 {
+		fresh = vim_msg // 04-11: transient "vim mode enabled/disabled"
+	} else {
+		fresh = fmt.aprintf("%d images, %d videos", c.image_count, c.video_count)
+	}
 	if fresh != status_text {
 		status_text = fresh // the previous string is bounded-leaked (one per
-		                   // folder open) — deliberately: never freed while a
+		                   // change) — deliberately: never freed while a
 		                   // layout may still reference it.
+	}
+}
+
+// Zoom-pill text (04-10, UIF-13): "NNN%" — percent of ZOOM_DEFAULT. Same
+// Clay-string discipline as status_text above: rebuilt only when the value
+// changes; the previous string is bounded-leaked by design (one small
+// string per distinct zoom value — never freed while a layout may reference
+// it). Text-only per the requirement — no icon glyph.
+zoom_pill_text: string
+zoom_pill_hover: bool = false
+
+update_zoom_pill_text :: proc(c: ^AppState) {
+	pct := int(math.round(c.tile_w / ui(f32(ZOOM_DEFAULT)) * 100.0))
+	fresh := fmt.aprintf("%d%%", pct)
+	if fresh != zoom_pill_text {
+		zoom_pill_text = fresh
 	}
 }
 
@@ -124,14 +157,35 @@ clay_color :: proc(col: rl.Color) -> clay.Color {
 // Grid geometry + scrolling
 // ---------------------------------------------------------------------------
 
+// caption_scale (04-07, decision 25): caption font multiplier, 1.0 at the
+// default zoom, 2.0 (the cap) once tiles reach 2× the default width. Drives
+// BOTH the caption font size and the caption block height so row_h never
+// drifts from Clay's laid-out caption block.
+caption_scale :: proc(c: ^AppState) -> f32 {
+	return min(max(c.tile_w / ui(f32(ZOOM_DEFAULT)), 1.0), 2.0)
+}
+
+// caption_h — the laid-out caption block height at the current scale.
+// CAPTION_H (32 = lineHeight 24 + childGap 2 + pad 4 + slack 2) equals the
+// laid-out block at scale 1. Only the lineHeight component scales with the
+// font: the tile's childGap/padding are fixed ui() constants in build_gallery
+// and do NOT scale — so the block is 24×s + 8, i.e. CAPTION_H plus the
+// scaled lineHeight's delta over the base. (04-07 measurement: the naive
+// CAPTION_H×s form overshoots Clay's laid-out block by 10 px/row at the 2×
+// cap — 8 px/row of NEW drift against the baseline 2 px slack — the exact
+// row_h desync the CAPTION_H comment warns of.)
+caption_h :: proc(c: ^AppState) -> f32 {
+	return ui(f32(CAPTION_H)) + (caption_scale(c) - 1.0) * ui(f32(24))
+}
+
 // grid_metrics resolves the whole grid layout from the current zoom + window
 // size: columns, total rows, row height, tile height, content height, and
 // the scroll viewport's size. Content height includes the date-header
 // spacers (03-07): one DATE_HEADER_H block above every date group.
 grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, tile_h: f32, content_h: f32, viewport_h: f32) {
 	tile_h = c.tile_w / TILE_ASPECT
-	row_h = tile_h + ui(f32(CAPTION_H))
-	viewport_w := f32(rl.GetScreenWidth()) - 2 * ui(f32(GRID_PAD))
+	row_h = tile_h + caption_h(c)
+	viewport_w := f32(rl.GetScreenWidth()) - ui(f32(SIDEBAR_W)) - 2 * ui(f32(GRID_PAD))
 	viewport_h = f32(rl.GetScreenHeight()) - ui(f32(BREADCRUMB_H)) - ui(f32(BOTTOM_BAR_H))
 	if viewport_h < 1 { viewport_h = 1 }
 	cols = max(1, int((viewport_w + ui(f32(TILE_GAP))) / (c.tile_w + ui(f32(TILE_GAP)))))
@@ -219,6 +273,7 @@ scroll_selection_into_view :: proc(c: ^AppState) {
 
 // scroll_by pages the grid by dy pixels (PageUp / PageDown, wheel, drag).
 scroll_by :: proc(c: ^AppState, dy: f32) {
+	if dy > 0 { grid_scroll_dir = 1 } else if dy < 0 { grid_scroll_dir = -1 }
 	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y + dy)
 }
 
@@ -232,29 +287,47 @@ grid_columns :: proc(c: ^AppState) -> int {
 // ---------------------------------------------------------------------------
 
 build_gallery :: proc(c: ^AppState) {
+	// 04-06: a set_transform happened since the last frame — every cached
+	// thumb may hold pre-transform pixels. Clear wholesale (rare, user-driven).
+	// (c.thumbs is map[string]rl.Texture2D per the thumb_cache contract —
+	// thumb_bad/thumb_pending hold no pixels and need no clearing.)
+	if thumbs_dirty {
+		for _, v in c.thumbs { rl.UnloadTexture(v) }
+		delete(c.thumbs)
+		c.thumbs = make(map[string]rl.Texture2D)
+		thumbs_dirty = false
+	}
 	cols, total_rows, row_h, tile_h, content_h, viewport_h := grid_metrics(c)
 	update_status_text(c)
+	update_zoom_pill_text(c)
 	n := len(c.entries)
 	// Zoom changes can shrink the content below the current scroll — clamp.
 	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y)
 
-	// --- virtualization window: visible rows ± one screen of margin ---
+	// --- virtualization window: visible rows ± one screen of margin, PLUS a
+	// directional look-ahead of one screen in the scroll direction (04-05,
+	// UIF-06 — decode runs ahead of the viewport instead of behind it) ---
 	first_row, last_row := 0, total_rows - 1
+	first_vis, last_vis := 0, total_rows - 1
 	if total_rows > 0 && row_h > 0 {
 		scroll_y := c.grid_scroll_y
-		first_vis := max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
-		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
+		first_vis = max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
+		last_vis = min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
 		margin_rows := max(1, int(viewport_h/row_h))
-		// Emit margin shrinks toward 1 row when the emit window would
-		// outgrow the thumb cache — a window bigger than the cache cannot
-		// be retained, so emit less rather than thrash (VFX-03, 03-03 Task 2).
-		for margin_rows > 1 {
-			emitted := (last_vis - first_vis + 1 + 2 * margin_rows) * cols
+		// Look-ahead rows: one extra screen toward later rows when scrolling
+		// down, toward earlier rows when scrolling up.
+		la_lo, la_hi := 0, 0
+		if grid_scroll_dir >= 0 { la_hi = margin_rows } else { la_lo = margin_rows }
+		// Emit-window budget (VFX-03, 03-03 Task 2): shrink look-ahead first,
+		// then the symmetric margin (never below 1) — a window bigger than the
+		// thumb cache cannot be retained, so emit less rather than thrash.
+		for {
+			emitted := (last_vis - first_vis + 1 + 2*margin_rows + la_lo + la_hi) * cols
 			if emitted <= thumb_cache_cap() { break }
-			margin_rows -= 1
+			if la_hi > la_lo { la_hi -= 1 } else if la_lo > 0 { la_lo -= 1 } else if margin_rows > 1 { margin_rows -= 1 } else { break }
 		}
-		first_row = max(0, first_vis - margin_rows)
-		last_row = min(total_rows - 1, last_vis + margin_rows)
+		first_row = max(0, first_vis - margin_rows - la_lo)
+		last_row = min(total_rows - 1, last_vis + margin_rows + la_hi)
 	}
 
 	// --- tile payloads: fixed size before emission; pointers stay valid ---
@@ -275,9 +348,13 @@ build_gallery :: proc(c: ^AppState) {
 				// this frame, so evict_thumbs_beyond_cap never picks it (VFX-03).
 				if c.thumb_emit_stamp == nil { c.thumb_emit_stamp = make(map[string]int) }
 				c.thumb_emit_stamp[c.entries[idx].path] = c.frame_count
-				// 02-03: enqueue the miss for the decode worker (cache-only
-				// draw_tile shows a placeholder until thumb_worker_collect lands).
-				thumb_worker_request(c, c.entries[idx])
+				// 02-03: enqueue the miss for the decode worker; 04-05: rows
+				// outside the visible window go to the look-ahead segment.
+				if r < first_vis || r > last_vis {
+					thumb_worker_request_ahead(c, c.entries[idx])
+				} else {
+					thumb_worker_request(c, c.entries[idx])
+				}
 			} else {
 				append(&tile_payloads, TileInfo{kind = .None, index = -1})
 			}
@@ -286,161 +363,196 @@ build_gallery :: proc(c: ^AppState) {
 
 	// --- element tree ---
 	if clay.UI(clay.ID("gallery_root"))({
-		layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}, layoutDirection = .TopToBottom},
+		layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}, layoutDirection = .LeftToRight},
 		backgroundColor = clay_color(COLOR_BACKGROUND),
 	}) {
-		// breadcrumb_bar — the opened folder's path (Task 4 adds the
-		// "Pick folder…" button at its right edge).
-		if clay.UI(clay.ID("breadcrumb_bar"))({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BREADCRUMB_H)))},
-				padding = {left = u16(ui(10)), right = u16(ui(10))},
-				childAlignment = {x = .Left, y = .Center},
-				childGap = u16(ui(8)),
-			},
-			backgroundColor = clay_color(COLOR_BAR),
+		build_places_sidebar(c) // 04-12: persistent left Places sidebar (decision 22)
+		if clay.UI(clay.ID("gallery_main"))({
+			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}, layoutDirection = .TopToBottom},
 		}) {
-			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15)), wrapMode = .None})
-			// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
-			// `if clay.UI(...)` form closes an element (the binding's deferred_none);
-			// a bare statement leaves it open and the next element nests inside it —
-			// every childless element here uses the empty if-body form for that reason
-			// (scratch/clayprobe proves it).
-			if clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
-			// "Pick folder…" at the right edge re-opens the folder prompt
-			// (hit-tested by id in the pointer pass — a plain Clay rect).
-			if clay.UI(clay.ID("pick_folder_btn"))({
+			// "Pick folder…" button at its right edge).
+			if clay.UI(clay.ID("breadcrumb_bar"))({
 				layout = {
-					sizing = {clay.SizingFit(), clay.SizingFit()},
-					padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+					sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BREADCRUMB_H)))},
+					padding = {left = u16(ui(10)), right = u16(ui(10))},
+					childAlignment = {x = .Left, y = .Center},
+					childGap = u16(ui(8)),
 				},
-				backgroundColor = clay_color(COLOR_TILE_BG),
+				backgroundColor = clay_color(COLOR_BAR),
 			}) {
-				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(14))})
-			}
-		}
-
-		// grid_scroll — vertical scroll container. The scroll offset is app-owned
-		// (grid_scroll_y) and rides in through clip.childOffset; wheel + drag-scroll
-		// are handled in the pointer pass (one code path for mouse and touch).
-		if clay.UI(clay.ID("grid_scroll"))({
-			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
-			clip = {horizontal = false, vertical = true, childOffset = {0, -c.grid_scroll_y}},
-		}) {
-			if clay.UI(clay.ID("thumb_grid"))({
-				layout = {
-					sizing = {clay.SizingFit(), clay.SizingFit()},
-					layoutDirection = .TopToBottom,
-					padding = {left = u16(ui(f32(GRID_PAD))), right = u16(ui(f32(GRID_PAD))), top = u16(ui(f32(GRID_PAD)))},
-				},
-			}) {
-				// Hidden rows + date headers above the window — fixed-height
-				// spacer keeps scroll geometry exact (03-07: the spacer spans
-				// hidden rows AND the header blocks interleaved with them).
-				hdr_h := ui(f32(DATE_HEADER_H))
-				if first_row > 0 {
-					spacer_top := grid_row_top(c, first_row) - ui(f32(GRID_PAD))
-					if clay.UI(clay.ID("grid_spacer_top"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_top)}},
-					}) {}
+				clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18)), wrapMode = .None})
+				// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
+				// `if clay.UI(...)` form closes an element (the binding's deferred_none);
+				// a bare statement leaves it open and the next element nests inside it —
+				// every childless element here uses the empty if-body form for that reason
+				// (scratch/clayprobe proves it).
+				if clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+				// "Home" left of "Pick folder…" (04-12, decision 22): the file-explorer
+				// back path — hit-tested by id in the pointer pass, like the other buttons.
+				if clay.UI(clay.ID("home_btn"))({
+					layout = {
+						sizing = {clay.SizingFit(), clay.SizingFit()},
+						padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+					},
+					backgroundColor = clay_color(COLOR_TILE_BG),
+				}) {
+					clay.TextStatic("Home", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
 				}
-				headers_emitted := 0
-				for r := first_row; r <= last_row; r += 1 {
-					in_row := min(cols, n - r*cols)
-					// date_header — group label above the first row of each date
-					// group (03-07). Entries are sorted date-then-name, so a date
-					// change marks a new group; the label is that group's date.
-					if row_has_date_header(c, cols, r) {
-						headers_emitted += 1
-						if clay.UI(clay.ID("date_header", u32(r)))({
-							layout = {
-								sizing = {clay.SizingFixed(f32(rl.GetScreenWidth()) - 2*ui(f32(GRID_PAD))), clay.SizingFixed(hdr_h)},
-								padding = {left = u16(ui(10))},
-								childAlignment = {x = .Left, y = .Center},
-							},
-							backgroundColor = clay_color(COLOR_BAR),
-						}) {
-							clay.TextDynamic(c.entries[r*cols].date, {
-								textColor = clay_color(COLOR_TEXT),
-								fontSize = u16(ui(14)),
-								wrapMode = .None,
-							})
-						}
+				// "Pick folder…" at the right edge re-opens the folder prompt
+				// (hit-tested by id in the pointer pass — a plain Clay rect).
+				if clay.UI(clay.ID("pick_folder_btn"))({
+					layout = {
+						sizing = {clay.SizingFit(), clay.SizingFit()},
+						padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+					},
+					backgroundColor = clay_color(COLOR_TILE_BG),
+				}) {
+					clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
+				}
+			}
+
+			// grid_scroll — vertical scroll container. The scroll offset is app-owned
+			// (grid_scroll_y) and rides in through clip.childOffset; wheel + drag-scroll
+			// are handled in the pointer pass (one code path for mouse and touch).
+			if clay.UI(clay.ID("grid_scroll"))({
+				layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
+				clip = {horizontal = false, vertical = true, childOffset = {0, -c.grid_scroll_y}},
+			}) {
+				if clay.UI(clay.ID("thumb_grid"))({
+					layout = {
+						sizing = {clay.SizingFit(), clay.SizingFit()},
+						layoutDirection = .TopToBottom,
+						padding = {left = u16(ui(f32(GRID_PAD))), right = u16(ui(f32(GRID_PAD))), top = u16(ui(f32(GRID_PAD)))},
+					},
+				}) {
+					// Hidden rows + date headers above the window — fixed-height
+					// spacer keeps scroll geometry exact (03-07: the spacer spans
+					// hidden rows AND the header blocks interleaved with them).
+					hdr_h := ui(f32(DATE_HEADER_H))
+					if first_row > 0 {
+						spacer_top := grid_row_top(c, first_row) - ui(f32(GRID_PAD))
+						if clay.UI(clay.ID("grid_spacer_top"))({
+							layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_top)}},
+						}) {}
 					}
-					if clay.UI(clay.ID("grid_row", u32(r)))({
-						layout = {
-							sizing = {clay.SizingFit(), clay.SizingFit()},
-							layoutDirection = .LeftToRight,
-							childGap = u16(ui(f32(TILE_GAP))),
-						},
-					}) {
-						for k := 0; k < in_row; k += 1 {
-							idx := r*cols + k
-							payload_ptr := rawptr(&tile_payloads[(r - first_row)*cols + k])
-							if clay.UI(clay.ID_LOCAL("thumb_tile", u32(idx)))({
+					headers_emitted := 0
+					for r := first_row; r <= last_row; r += 1 {
+						in_row := min(cols, n - r*cols)
+						// date_header — group label above the first row of each date
+						// group (03-07). Entries are sorted date-then-name, so a date
+						// change marks a new group; the label is that group's date.
+						if row_has_date_header(c, cols, r) {
+							headers_emitted += 1
+							if clay.UI(clay.ID("date_header", u32(r)))({
 								layout = {
-									sizing = {clay.SizingFixed(c.tile_w), clay.SizingFit()},
-									layoutDirection = .TopToBottom,
-									childGap = u16(ui(2)),
-									padding = {bottom = u16(ui(4))},
+									sizing = {clay.SizingFixed(f32(rl.GetScreenWidth()) - ui(f32(SIDEBAR_W)) - 2*ui(f32(GRID_PAD))), clay.SizingFixed(hdr_h)}, // 04-12: sidebar-subtracted viewport (matches grid_metrics)
+									padding = {left = u16(ui(10))},
+									childAlignment = {x = .Left, y = .Center},
 								},
-								backgroundColor = clay_color(COLOR_TILE_BG),
+								backgroundColor = clay_color(COLOR_BAR),
 							}) {
-								// tile_image — aspect-locked box; the overlay pass draws the thumbnail
-								// + borders here. Empty if-body closes the element so tile_caption lands
-								// below it (a bare statement would nest the caption inside the image box).
-								if clay.UI(clay.ID_LOCAL("tile_image"))({
-									layout = {sizing = {clay.SizingPercent(1.0), clay.SizingFixed(tile_h)}},
-									custom = {customData = payload_ptr},
-								}) {}
-								// tile_caption — filename under the tile.
-								if clay.UI(clay.ID_LOCAL("tile_caption"))({
-									layout = {sizing = {clay.SizingFit(), clay.SizingFit()}},
+								clay.TextDynamic(c.entries[r*cols].date, {
+									textColor = clay_color(COLOR_TEXT),
+									fontSize = u16(ui(17)),
+									wrapMode = .None,
+								})
+							}
+						}
+						if clay.UI(clay.ID("grid_row", u32(r)))({
+							layout = {
+								sizing = {clay.SizingFit(), clay.SizingFit()},
+								layoutDirection = .LeftToRight,
+								childGap = u16(ui(f32(TILE_GAP))),
+							},
+						}) {
+							for k := 0; k < in_row; k += 1 {
+								idx := r*cols + k
+								payload_ptr := rawptr(&tile_payloads[(r - first_row)*cols + k])
+								if clay.UI(clay.ID_LOCAL("thumb_tile", u32(idx)))({
+									layout = {
+										sizing = {clay.SizingFixed(c.tile_w), clay.SizingFit()},
+										layoutDirection = .TopToBottom,
+										childGap = u16(ui(2)),
+										padding = {bottom = u16(ui(4))},
+									},
+									backgroundColor = clay_color(COLOR_TILE_BG),
 								}) {
-									clay.TextDynamic(c.entries[idx].name, {
-										textColor = clay_color(COLOR_TEXT_DIM),
-										fontSize = u16(ui(f32(CAPTION_FONT))),
-										lineHeight = u16(ui(20)),
-										wrapMode = .None,
-										textAlignment = .Center,
-									})
+									// tile_image — aspect-locked box; the overlay pass draws the thumbnail
+									// + borders here. Empty if-body closes the element so tile_caption lands
+									// below it (a bare statement would nest the caption inside the image box).
+									if clay.UI(clay.ID_LOCAL("tile_image"))({
+										layout = {sizing = {clay.SizingPercent(1.0), clay.SizingFixed(tile_h)}},
+										custom = {customData = payload_ptr},
+									}) {}
+									// tile_caption — filename under the tile.
+									if clay.UI(clay.ID_LOCAL("tile_caption"))({
+										layout = {sizing = {clay.SizingFit(), clay.SizingFit()}},
+									}) {
+										clay.TextDynamic(c.entries[idx].name, {
+											textColor = clay_color(COLOR_TEXT_DIM),
+											fontSize = u16(ui(f32(CAPTION_FONT)) * caption_scale(c)),
+											lineHeight = u16(ui(24) * caption_scale(c)),
+											wrapMode = .None,
+											textAlignment = .Center,
+										})
+									}
 								}
 							}
 						}
 					}
-				}
-				// Hidden rows + date headers below the window: everything the
-				// content height says exists but the emitted elements don't
-				// cover (03-07 — headers included).
-				spacer_bottom := content_h - ui(f32(GRID_PAD))
-				if first_row > 0 { spacer_bottom -= grid_row_top(c, first_row) - ui(f32(GRID_PAD)) }
-				spacer_bottom -= f32(headers_emitted)*hdr_h + f32(last_row - first_row + 1)*row_h
-				if spacer_bottom > 0 {
-					if clay.UI(clay.ID("grid_spacer_bottom"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_bottom)}},
-					}) {}
+					// Hidden rows + date headers below the window: everything the
+					// content height says exists but the emitted elements don't
+					// cover (03-07 — headers included).
+					spacer_bottom := content_h - ui(f32(GRID_PAD))
+					if first_row > 0 { spacer_bottom -= grid_row_top(c, first_row) - ui(f32(GRID_PAD)) }
+					spacer_bottom -= f32(headers_emitted)*hdr_h + f32(last_row - first_row + 1)*row_h
+					if spacer_bottom > 0 {
+						if clay.UI(clay.ID("grid_spacer_bottom"))({
+							layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_bottom)}},
+						}) {}
+					}
 				}
 			}
-		}
 
-		// bottom_bar — status left, zoom slider right.
-		if clay.UI(clay.ID("bottom_bar"))({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BOTTOM_BAR_H)))},
-				padding = {left = u16(ui(10)), right = u16(ui(10))},
-				childAlignment = {x = .Left, y = .Center},
-				childGap = u16(ui(10)),
-			},
-			backgroundColor = clay_color(COLOR_BAR),
-		}) {
-			if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
-				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15))})
+			// bottom_bar — status left, zoom slider right.
+			if clay.UI(clay.ID("bottom_bar"))({
+				layout = {
+					sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BOTTOM_BAR_H)))},
+					padding = {left = u16(ui(10)), right = u16(ui(10))},
+					childAlignment = {x = .Left, y = .Center},
+					childGap = u16(ui(10)),
+				},
+				backgroundColor = clay_color(COLOR_BAR),
+			}) {
+				if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
+					clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18))})
+				}
+				if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+				// Pill colors (04-10): dark text on the accent hover fill keeps
+				// contrast; idle is light text on COLOR_TILE_BG. Odin has no inline
+				// if-expression — the established precompute pattern (ui_scrub's
+				// `col`) carries the plan's values.
+				pill_bg := COLOR_TILE_BG
+				pill_fg := COLOR_TEXT
+				if zoom_pill_hover {
+					pill_bg = COLOR_ACCENT
+					pill_fg = rl.Color{18, 18, 18, 255}
+				}
+				if clay.UI(clay.ID("zoom_pill"))({
+					layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(4)), right = u16(ui(4)), top = u16(ui(4)), bottom = u16(ui(4))}},
+					backgroundColor = clay_color(pill_bg),
+				}) {
+					clay.TextDynamic(zoom_pill_text, {
+						textColor = clay_color(pill_fg),
+						fontSize  = u16(ui(14)),
+						wrapMode  = .None,
+					})
+				}
+				if clay.UI(clay.ID("zoom_slider"))({
+					layout = {sizing = {clay.SizingFixed(ui(f32(SLIDER_W))), clay.SizingFixed(ui(f32(SLIDER_H)))}},
+					custom = {customData = rawptr(&slider_payload)},
+				}) {}
 			}
-			if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
-			if clay.UI(clay.ID("zoom_slider"))({
-				layout = {sizing = {clay.SizingFixed(ui(f32(SLIDER_W))), clay.SizingFixed(ui(f32(SLIDER_H)))}},
-				custom = {customData = rawptr(&slider_payload)},
-			}) {}
 		}
 	}
 }
@@ -459,6 +571,7 @@ point_in_box :: proc(p: rl.Vector2, b: rl.Rectangle) -> bool {
 // tile width live. Touch arrives here as mouse events through raylib/GLFW —
 // tap = click, drag = drag-scroll (scroll_by): one code path for both input types.
 gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
+	if palette_open { return } // 04-11: the palette overlay eats pointer input
 	// Buttons are plain Clay rects, hit-tested by element id (works in every
 	// view: Open on the prompt, "Pick folder…" in the breadcrumb).
 	if rl.IsMouseButtonReleased(.LEFT) {
@@ -472,27 +585,68 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 			if cmd.id == clay.ID("pick_folder_btn").id && point_in_box(mouse, box) {
 				pick_folder_action(c)
 			}
+			if cmd.id == clay.ID("home_btn").id && point_in_box(mouse, box) {
+				c.view = .Home // 04-12: file-explorer back path
+			}
+			// Places sidebar rows (04-12: the sidebar is persistent — home AND
+			// gallery; this block is view-agnostic, so place_N lands here).
+			ps := places()
+			for pi := 0; pi < len(ps); pi += 1 {
+				if cmd.id == clay.ID(fmt.aprintf("place_%d", pi)).id && point_in_box(mouse, box) {
+					open_folder(c, ps[pi].path)
+				}
+			}
+			if cmd.id == clay.ID("zoom_pill").id && point_in_box(mouse, box) {
+				c.tile_w = ui(f32(ZOOM_DEFAULT)) // UIF-13: click resets to default
+				c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y) // zoom-out can shrink content
+			}
 		}
 	}
 	if c.view != .Gallery { return }
 	mouse := rl.GetMousePosition()
 	button_down := rl.IsMouseButtonDown(.LEFT)
 
+	// Zoom-pill hover (04-10): per-frame hit-test; the layout reads
+	// zoom_pill_hover for the accent fill.
+	zoom_pill_hover = false
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.id == clay.ID("zoom_pill").id {
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			if point_in_box(mouse, box) { zoom_pill_hover = true }
+			break
+		}
+	}
+
 	// Wheel + drag scrolling — app-owned grid_scroll_y (see scroll_by). Touch
 	// drag arrives as a mouse drag through raylib/GLFW: one code path for both
 	// input types. A drag past the 8 px click threshold below suppresses the
 	// tile click, so dragging and clicking coexist.
-	in_grid := mouse.y >= ui(f32(BREADCRUMB_H)) && mouse.y < f32(rl.GetScreenHeight()) - ui(f32(BOTTOM_BAR_H))
+	in_grid := mouse.x >= ui(f32(SIDEBAR_W)) && mouse.y >= ui(f32(BREADCRUMB_H)) && mouse.y < f32(rl.GetScreenHeight()) - ui(f32(BOTTOM_BAR_H))
 	if in_grid {
+		// Ctrl+wheel: cursor-anchored zoom (04-07, decision 25) — same modifier
+		// vocabulary as the scrub view's zoom (Ctrl+Plus/Minus) and Krita's
+		// wheel-zoom convention. Plain wheel keeps scrolling.
 		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
-			_, _, row_h, _, _, _ := grid_metrics(c)
-			scroll_by(c, -wheel * 3 * row_h) // three rows per notch
-		}
-		if button_down {
-			if d := rl.GetMouseDelta(); d.y != 0 {
-				scroll_by(c, -d.y)
+			if rl.IsKeyDown(.LEFT_CONTROL) || rl.IsKeyDown(.RIGHT_CONTROL) {
+				factor := wheel > 0 ? f32(1.15) : f32(1.0) / f32(1.15)
+				gallery_zoom_at(c, c.tile_w * factor, mouse)
+			} else {
+				_, _, row_h, _, _, _ := grid_metrics(c)
+				scroll_by(c, -wheel * 3 * row_h) // three rows per notch
 			}
 		}
+		if button_down {
+			// 04-13: while a scrollbar drag is active the grid does not drag-scroll.
+			if !grid_sb.dragging {
+				if d := rl.GetMouseDelta(); d.y != 0 {
+					scroll_by(c, -d.y)
+				}
+			}
+		}
+	} else if wheel := rl.GetMouseWheelMove(); wheel != 0 && mouse.x < ui(f32(SIDEBAR_W)) {
+		// 04-13: wheel over the Places sidebar scrolls it (app-owned sidebar_scroll_y).
+		sidebar_scroll_y = clamp_sidebar_scroll(sidebar_scroll_y - wheel * 3 * ui(f32(HOME_ROW_H)))
 	}
 
 	hovered := -1
@@ -538,9 +692,13 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 
 	if rl.IsMouseButtonPressed(.LEFT) {
 		press_index = -1
-		if hovered >= 0 {
-			press_index = hovered
-			press_pos = mouse
+		// 04-13: a press that starts on the overlay scrollbar's zone never
+		// becomes a tile click.
+		if !in_sb_zone(grid_sb_panel(c), mouse) {
+			if hovered >= 0 {
+				press_index = hovered
+				press_pos = mouse
+			}
 		}
 	}
 	if rl.IsMouseButtonReleased(.LEFT) {
@@ -603,9 +761,9 @@ draw_custom_command :: proc(c: ^AppState, command: clay.RenderCommand) {
 	}
 }
 
-// draw_tile renders one thumbnail: the decoded texture (aspect-fit) or a
-// neutral placeholder, then the video/still border (SNAP-13) and the
-// selection outline.
+// draw_tile renders one thumbnail: the decoded texture (centered cover-crop,
+// 04-06 decision 21) or a neutral placeholder, then the video/still border
+// (SNAP-13) and the selection outline.
 draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 	if ti.index < 0 || ti.index >= len(c.entries) {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
@@ -622,19 +780,36 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 		ext_c, cerr := strings.clone_to_cstring(ext)
 		if cerr == nil {
 			defer mem.free(rawptr(ext_c))
-			sz := ui(15)
+			sz := ui(18)
 			tw := rl.MeasureTextEx(font, ext_c, sz, 1).x
 			rl.DrawTextEx(font, ext_c, rl.Vector2{box.x + (box.width - tw)/2, box.y + (box.height - sz)/2}, sz, 1, COLOR_TEXT_DIM)
 		}
 	} else {
 		t := tex.?
-		// Aspect-fit the thumbnail inside the tile box.
-		sc := min(box.width/f32(t.width), box.height/f32(t.height))
-		dw := f32(t.width)*sc
-		dh := f32(t.height)*sc
-		dst := rl.Rectangle{box.x + (box.width - dw)/2, box.y + (box.height - dh)/2, dw, dh}
+		// Cover-crop (04-06, decision 21): fill the tile box, cropping the
+		// overflow symmetrically — portrait photos fill the landscape tile
+		// instead of letterboxing. Source rect = the largest box with the
+		// TILE aspect that fits inside the texture; DrawTexturePro scales it
+		// onto the full box; scissor clips nothing (the dst == box), but keep
+		// the scissor for safety during future zoom work.
+		aspect := box.width / box.height
+		tex_aspect := f32(t.width) / f32(t.height)
 		src := rl.Rectangle{0, 0, f32(t.width), f32(t.height)}
+		if tex_aspect > aspect {
+			// Texture wider than tile: crop left/right.
+			cw := f32(t.height) * aspect
+			src.x = (f32(t.width) - cw) / 2
+			src.width = cw
+		} else if tex_aspect < aspect {
+			// Texture taller than tile (portrait): crop top/bottom.
+			ch := f32(t.width) / aspect
+			src.y = (f32(t.height) - ch) / 2
+			src.height = ch
+		}
+		dst := rl.Rectangle{box.x, box.y, box.width, box.height}
+		rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
 		rl.DrawTexturePro(t, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+		rl.EndScissorMode()
 	}
 
 	// Video/still distinction (SNAP-13): filmstrip border on MP4s, plain
@@ -707,6 +882,43 @@ zoom_step :: proc(c: ^AppState, dir: int) {
 	c.tile_w = min(max(c.tile_w + f32(dir)*ui(f32(ZOOM_STEP)), zoom_min()), zoom_max())
 }
 
+// gallery_zoom_at (04-07, decision 25): set tile width to `want` (clamped to
+// [zoom_min(), zoom_max()]) while keeping the row under `anchor` pinned at
+// the same screen y. Vertical anchor only — the grid scrolls vertically;
+// columns re-wrap with no horizontal scroll to anchor. The row under the
+// cursor is found by walking grid_row_top (the same mapping build_gallery
+// emits with), its fractional offset within the row is preserved across the
+// row_h change, and grid_scroll_y is re-solved so the row stays put.
+gallery_zoom_at :: proc(c: ^AppState, want: f32, anchor: rl.Vector2) {
+	old_w := c.tile_w
+	new_w := min(max(want, zoom_min()), zoom_max())
+	if new_w == old_w { return }
+
+	_, _, row_h_old, _, _, _ := grid_metrics(c)
+
+	// Row under the anchor: screen y → grid-content y, then walk the
+	// monotonic grid_row_top mapping for the row index.
+	anchor_grid_y := anchor.y - ui(f32(BREADCRUMB_H)) + c.grid_scroll_y
+	row := 0
+	for r := 0; r < 4096; r += 1 {
+		if grid_row_top(c, r) > anchor_grid_y { row = max(0, r - 1); break }
+	}
+	row_top_old := grid_row_top(c, row)
+	frac := (anchor_grid_y - row_top_old) / row_h_old // 0..1 within the row
+
+	// Apply the zoom. Every row above the anchor grows by Δrow_h in grid
+	// space, so the anchor row's own top moves too — re-locate it with
+	// grid_row_top AFTER the width change and keep the cursor's fractional
+	// offset within the row pinned at the anchor's screen y (04-07: the
+	// plan's row_top_old + frac·Δrow_h form measured a 216 px row jump over a
+	// 5-notch gesture — it dropped the r·Δrow_h shift of every row above —
+	// so the anchor re-solves against the new row top instead).
+	c.tile_w = new_w
+	_, _, row_h_new, _, _, _ := grid_metrics(c)
+	target_grid_y := grid_row_top(c, row) + frac * row_h_new
+	c.grid_scroll_y = clamp_scroll_y(c, target_grid_y - (anchor.y - ui(f32(BREADCRUMB_H))))
+}
+
 // enter_open_selected — Enter on the selection: MP4 raises the open request,
 // JPG is a no-op (SNAP-01: stills never open, never get written).
 enter_open_selected :: proc(c: ^AppState) {
@@ -745,6 +957,8 @@ gallery_key_action :: proc(c: ^AppState, key: rl.KeyboardKey) {
 		}
 	case .ENTER:
 		enter_open_selected(c)
+	case .ESCAPE:
+		c.view = .Home // 04-12: gallery → home (scrub's Esc→gallery cascade untouched)
 	case .MINUS:
 		zoom_step(c, -1)
 	case .EQUAL:
@@ -754,6 +968,12 @@ gallery_key_action :: proc(c: ^AppState, key: rl.KeyboardKey) {
 }
 
 handle_gallery_input :: proc(c: ^AppState) {
+	// 04-11: ':' opens the palette; Space toggles vim; vim motions ride the
+	// char queue when the mode is on. Unconsumed chars fall through and are
+	// dropped (the gallery has no text input).
+	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		_ = vim_char(c, rune(ch))
+	}
 	for {
 		k := rl.GetKeyPressed()
 		if k == .KEY_NULL { break }
@@ -833,7 +1053,7 @@ draw_prompt_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	path_c, _ := strings.clone_to_cstring(path)
 	defer mem.free(rawptr(path_c))
 	tx := box.x + ui(8)
-	sz := ui(15) // prompt text size — caret ty math reads the same var
+	sz := ui(18) // prompt text size — caret ty math reads the same var
 	ty := box.y + (box.height - sz) / 2
 	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, sz, 1, COLOR_TEXT)
 	// caret — 2 Hz blink, one line-height tall inside the box
@@ -859,7 +1079,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 		backgroundColor = clay_color(COLOR_BACKGROUND),
 	}) {
 		clay.TextStatic("snappEdd", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(40))})
-		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(16))})
+		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(19))})
 		// prompt_box — typed path; the overlay pass draws the whole box
 		// (background + text + caret). No Clay backgroundColor: Clay emits the
 		// custom command BEFORE the element's background rect, so a Clay-drawn
@@ -881,7 +1101,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 			},
 			backgroundColor = clay_color(COLOR_ACCENT),
 		}) {
-			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(15))})
+			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(18))})
 		}
 		if clay.UI(clay.ID("prompt_status"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 			status := c.prompt_error
@@ -890,7 +1110,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 				status = "type a folder path, then press Open or Enter"
 				col = COLOR_TEXT_DIM
 			}
-			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = u16(ui(14))})
+			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = u16(ui(17))})
 		}
 	}
 }

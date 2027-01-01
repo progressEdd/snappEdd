@@ -61,18 +61,29 @@ ui_scale: f32 = 1.0
 ui :: proc(base: f32) -> f32 { return base*ui_scale }
 
 detect_ui_scale :: proc() -> f32 {
-	// Override for verifies: exercises scaling on the scale-1 test host.
+	// 04-03: explicit f32 — untyped 0.0 defaults to f64 in this Odin build.
+	scale := f32(0.0)
+	// SNAPPEDD_UI_SCALE: verifies override — exercises scaling on the
+	// scale-1 test host (02-04 Task 1).
 	if s := libc.getenv("SNAPPEDD_UI_SCALE"); s != nil {
-		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v >= 1.0 && v <= 3.0 { return v }
+		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v >= 1.0 && v <= 3.0 { scale = v }
 	}
-	dpi := rl.GetWindowScaleDPI()
-	s := min(dpi.x, dpi.y)
-	// Probe (02-04 Task 1, scratch/scaleprobe.odin): GetWindowScaleDPI()
-	// reports (1.0, 1.0) on this host; the physical-size derivation
-	// (941 mm / 3840 px → ~1.08) is EDID noise on Wayland, not a real scale —
-	// GetWindowScaleDPI stays the single source.
-	if s <= 0 { s = 1.0 }
-	return min(max(s, 1.0), 3.0)
+	if scale == 0 {
+		dpi := rl.GetWindowScaleDPI()
+		scale = min(dpi.x, dpi.y)
+		// Probe (02-04 Task 1, scratch/scaleprobe.odin): the physical-size
+		// derivation (941 mm / 3840 px → ~1.08) is EDID noise on Wayland —
+		// GetWindowScaleDPI stays the single source.
+		if scale <= 0 { scale = 1.0 }
+	}
+	// 04-03 (UIF-01, decision 19): SNAPPEDD_FONT_SCALE multiplies on top of
+	// the detected content scale (and on top of SNAPPEDD_UI_SCALE when both
+	// are set) — manual control for displays where content-scale detection
+	// under-reports. Final clamp [1.0, 3.0] covers both.
+	if s := libc.getenv("SNAPPEDD_FONT_SCALE"); s != nil {
+		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v > 0 { scale *= v }
+	}
+	return min(max(scale, 1.0), 3.0)
 }
 
 // App state is owned here; the gallery view (ui_gallery.odin) reads/mutates it.
@@ -138,6 +149,8 @@ clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 		build_folder_prompt(c)
 	case .Scrub:
 		build_scrub(c)
+	case .Home:
+		build_home(c)
 	}
 	commands := clay.EndLayout(rl.GetFrameTime())
 	// Scrub pointer pass (01-05 Task 2): strip taps / drag-scroll / Save /
@@ -146,6 +159,9 @@ clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 	// scrub view dispatches from here instead of adding a second call site.
 	if c.view == .Scrub {
 		scrub_pointer_pass(c, commands)
+	}
+	if c.view == .Home {
+		home_pointer_pass(c, commands)
 	}
 	return commands
 }
@@ -224,6 +240,7 @@ open_folder :: proc(c: ^AppState, dir: string) -> string {
 	c.grid_scroll_y = 0 // fresh folder starts at the top
 	c.view = .Gallery
 	save_prefs_last_folder(dir) // last-used folder persists across restarts
+	push_recent_folder(dir) // 04-12: recents list (decision 22)
 	return ""
 }
 
@@ -275,13 +292,20 @@ save_prefs_last_folder :: proc(dir: string) {
 // ---------------------------------------------------------------------------
 
 handle_input :: proc(c: ^AppState) {
+	vim_tick() // 04-11: decay the transient status message (every view, every frame)
+	if palette_open {
+		palette_input(c) // 04-11: palette owns all input while open
+		return
+	}
 	switch c.view {
 	case .FolderPrompt:
-		handle_prompt_input(c)
+		handle_prompt_input(c) // vim is inert while typing a path
 	case .Gallery:
 		handle_gallery_input(c)
 	case .Scrub:
 		handle_scrub_input(c)
+	case .Home:
+		handle_home_input(c)
 	}
 }
 
@@ -314,6 +338,7 @@ handle_scrub_input :: proc(c: ^AppState) {
 	// second one (the plan's separate transform loop merged here for that
 	// reason; every key contract is unchanged).
 	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		if vim_char(c, rune(ch)) { continue } // 04-11: ':' / Space / g / G (j/k/h/l/w/b/e stay with the maps below or go unclaimed)
 		switch rune(ch) {
 		case ',':
 			transform_rotate(c, -1) // rotate CCW, persists via set_transform
@@ -331,6 +356,9 @@ handle_scrub_input :: proc(c: ^AppState) {
 	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
 	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
 	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
+	// --- level-frame jumps (04-04, UIF-05, decision 20): always active ---
+	if rl.IsKeyPressed(.U) { scrub_jump_level(-1) } // previous level frame
+	if rl.IsKeyPressed(.I) { scrub_jump_level(+1) } // next level frame
 	// --- zoom key map (VFX-06, 03-06 Task 1): Ctrl+Plus / Ctrl+Minus ---
 	// Plus covers '=' (the US-layout '+' is Shift+'=') and the keypad '+';
 	// Minus covers '-' and the keypad '-'. Same clamps as every other zoom
@@ -362,6 +390,7 @@ handle_scrub_input :: proc(c: ^AppState) {
 consume_open_request :: proc(c: ^AppState) {
 	if c.open_request != "" {
 		c.scrub_path = c.open_request
+		push_recent_file(c.scrub_path) // 04-12: recent clips (decision 2)
 		c.open_request = ""
 		c.view = .Scrub
 	}
@@ -434,42 +463,52 @@ PreviewCache :: struct {
 	order:   [dynamic]string,    // insertion order; front = oldest (evicted first)
 }
 
+// preview_cache_get — cache lookup without decoding. ok=false means "miss —
+// the caller decides whether to decode synchronously or request the worker"
+// (04-02: the scrub view requests; preview_for and the harnesses decode).
+preview_cache_get :: proc(c: ^PreviewCache, clip_path: string) -> ([]Frame, bool) {
+	if c.entries == nil { return nil, false }
+	if frames, ok := c.entries[clip_path]; ok { return frames, true }
+	return nil, false
+}
+
+// preview_cache_insert — insert a decoded strip + run the cap eviction. The
+// frames are MOVED into the cache (the caller must not free them). Used by
+// preview_for (decode-on-miss) and by preview_worker_collect (04-02: the
+// worker decodes off-thread, the main thread inserts + evicts here).
+preview_cache_insert :: proc(c: ^PreviewCache, clip_path: string, frames: []Frame) {
+	if c.entries == nil { c.entries = make(map[string][]Frame) }
+	if _, exists := c.entries[clip_path]; exists { return } // never duplicate
+	c.entries[clip_path] = frames
+	append(&c.order, clip_path)
+	// Evict oldest-inserted beyond the cap (insertion-order LRU, v1). The
+	// eviction body is the 04-01 map-rebuild form — single-key delete is a
+	// double-free hazard in this Odin build.
+	for len(c.order) > PREVIEW_CACHE_CAP {
+		oldest := c.order[0]
+		if old, ok := c.entries[oldest]; ok {
+			for i := 0; i < len(old); i += 1 { delete(old[i].rgb) }
+			delete(old)
+			fresh := make(map[string][]Frame)
+			for k, v in c.entries { if k != oldest { fresh[k] = v } }
+			delete(c.entries)
+			c.entries = fresh
+		}
+		trimmed := make([dynamic]string, 0, PREVIEW_CACHE_CAP)
+		for i := 1; i < len(c.order); i += 1 { append(&trimmed, c.order[i]) }
+		delete(c.order)
+		c.order = trimmed
+	}
+}
+
 // preview_for returns the cached preview strip for clip_path, decoding on the
 // first request (decode-on-miss). Repeated calls for the same path return the
 // identical backing slice (no re-decode) — machine-checked by `decodedump cache`.
 preview_for :: proc(c: ^PreviewCache, clip_path: string, width: i32 = 720) -> []Frame {
-	if c.entries == nil {
-		c.entries = make(map[string][]Frame)
-	}
-	// Cache hit — identical backing slice, no decode.
-	if frames, ok := c.entries[clip_path]; ok {
-		return frames
-	}
-	// Decode-on-miss.
+	if frames, ok := preview_cache_get(c, clip_path); ok { return frames }
 	frames, err := decode_clip_preview(clip_path, width)
-	if err != "" {
-		return nil
-	}
-	c.entries[clip_path] = frames
-	append(&c.order, clip_path)
-	// Evict oldest-inserted beyond the cap (insertion-order LRU, v1).
-	for len(c.order) > PREVIEW_CACHE_CAP {
-		oldest := c.order[0]
-		if old, ok := c.entries[oldest]; ok {
-			for i := 0; i < len(old); i += 1 {
-				delete(old[i].rgb)
-			}
-			delete(old)
-			delete(c.entries[oldest])
-		}
-		// Rebuild order without the front (cap is tiny; eviction is rare).
-		trimmed := make([dynamic]string, 0, PREVIEW_CACHE_CAP)
-		for i := 1; i < len(c.order); i += 1 {
-			append(&trimmed, c.order[i])
-		}
-		delete(c.order)
-		c.order = trimmed
-	}
+	if err != "" { return nil }
+	preview_cache_insert(c, clip_path, frames)
 	return frames
 }
 
