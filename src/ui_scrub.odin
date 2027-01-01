@@ -612,7 +612,17 @@ clamp_strip_scroll :: proc(x: f32) -> f32 {
 	content_w, viewport_w := strip_metrics()
 	out := x
 	if out < 0 { out = 0 }
-	if out > content_w - viewport_w { out = content_w - viewport_w }
+	// UIF-02 (decision 17): only clamp to the upper bound when the content
+	// actually overflows — with content narrower than the viewport the old
+	// unconditional clamp made the bound negative and every scroll yanked
+	// the strip left-of-origin (content shifts RIGHT on `k` in few-unique
+	// clips like P1040503.MP4). Lower bound 0 wins for short strips.
+	max_off := content_w - viewport_w
+	if max_off > 0 && out > max_off { out = max_off }
+	// Content narrower than the viewport: pin to origin so a stray positive
+	// offset can never scroll a fitting strip sideways ("lower bound 0 wins
+	// for short strips" — keeps the harness contract: clamp(±x) == 0).
+	if max_off <= 0 { out = 0 }
 	return out
 }
 
