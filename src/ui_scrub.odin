@@ -781,6 +781,21 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		}
 	}
 
+	// Shift+wheel — GIMP axis swap (04-08, todo 14; research/gimp-shift-wheel-
+	// scroll.md §1-2): vertical wheel motion pans horizontally while zoomed.
+	// Ctrl is checked first (Ctrl+Shift+wheel still zooms). Step is
+	// viewport-relative like GIMP's scroll_unit (min(page/2, page^(2/3)) —
+	// here simply preview-width/3, clamped by clamp_scrub_pan).
+	if rl.IsKeyDown(.LEFT_SHIFT) && !rl.IsKeyDown(.LEFT_CONTROL) && in_preview && scrub.zoom > 1.0 {
+		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
+			step := min(scrub_preview_box.width/3.0, math.pow(scrub_preview_box.width, 2.0/3.0))
+			// Wheel up pans left (content moves right) — the GIMP 2.10
+			// UP→LEFT swap direction (research §1, 2.10 comparison).
+			scrub.pan.x += wheel * step
+			clamp_scrub_pan()
+		}
+	}
+
 	// Two-point pinch (touch) — manual: track the inter-point distance and
 	// scale zoom by new_dist / prev_dist (prev rides in session state,
 	// scrub.pinch_dist). Inside the preview area the gesture suppresses
