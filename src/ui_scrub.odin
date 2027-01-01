@@ -147,6 +147,7 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	// pinch gesture reset alongside the other session resets.
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
+	birdseye_dragging = false
 	scrub.pinch_dist = 0
 	scrub.loading = false // (the async branch below sets it true on a cache miss)
 	release_scrub_fullres() // clip change frees the lazy full-res slot (Task 2)
@@ -324,6 +325,7 @@ set_scrub_zoom :: proc(z: f32) {
 	scrub.zoom = nz
 	if scrub.zoom <= 1.0 {
 		scrub.pan = rl.Vector2{0, 0}
+		birdseye_dragging = false
 		release_scrub_fullres() // zoom exit frees the full-res slot (Task 2)
 	}
 }
@@ -377,6 +379,7 @@ set_scrub_zoom_at :: proc(z: f32, anchor: rl.Vector2) {
 unwind_scrub_zoom :: proc() {
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
+	birdseye_dragging = false
 	release_scrub_fullres() // Esc zoom-exit frees the full-res slot (Task 2)
 }
 
@@ -387,6 +390,7 @@ unwind_scrub_zoom :: proc() {
 clamp_scrub_pan :: proc() {
 	if scrub.zoom <= 1.0 {
 		scrub.pan = rl.Vector2{0, 0}
+		birdseye_dragging = false
 		return
 	}
 	mx := max(0.0, (scrub.last_dw - scrub_preview_box.width) * 0.5)
@@ -728,6 +732,10 @@ middle_pan_grab:   rl.Vector2
 zoom_gesture_timer: f32 = 0.0 // seconds remaining of "gesture live" (set 0.35 per wheel step)
 zoom_lens_alpha:    f32 = 0.0 // eased 0..1 — fades the lens in/out
 
+// Bird's-eye drag state (04-09, decision 24) — press inside the navigator
+// panel pans the main preview; the viewport square follows the cursor.
+birdseye_dragging: bool = false
+
 // draw_scrub_overlays — per-frame lens bookkeeping + the bird's-eye call
 // (Task 2). Called from draw_scrub_preview's zoom branch. `box` is the
 // preview custom-command box; `mouse` the cursor; `tex` the drawn frame
@@ -837,8 +845,25 @@ draw_birdseye :: proc(box: rl.Rectangle) {
 	rl.DrawRectangleLinesEx(panel, 1, rl.Color{220, 220, 220, 90})
 }
 
+// birdseye_panel_rect — the navigator panel's screen rect, derived from the
+// preview box exactly as draw_birdseye draws it (04-09). Width 0 when the
+// bird's-eye is not showing (zoom ≤ 1.0 or no strip texture) so callers skip.
+birdseye_panel_rect :: proc(box: rl.Rectangle) -> rl.Rectangle {
+	if scrub.zoom <= 1.0 { return rl.Rectangle{} }
+	t := strip_texture(scrub.current_unique)
+	if t == nil { return rl.Rectangle{} }
+	tex := t.?
+	tw := ui(f32(BIRD_EYE_W))
+	th := tw * f32(tex.height) / f32(tex.width)
+	return rl.Rectangle{
+		box.x + box.width - tw - ui(f32(BIRD_EYE_MARGIN)),
+		box.y + box.height - th - ui(f32(BIRD_EYE_MARGIN)),
+		tw, th,
+	}
+}
+
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
-	if c.view != .Scrub { return }
+	if c.view != .Scrub { birdseye_dragging = false; return }
 	mouse := rl.GetMousePosition()
 	button_down := rl.IsMouseButtonDown(.LEFT)
 
@@ -952,7 +977,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	// Drag-pan — while zoom > 1.0, a left-drag inside the preview area moves
 	// pan (screen px), clamped so the frame edges cannot be dragged past the
 	// preview area beyond fit (clamp_scrub_pan against the drawn size).
-	if scrub.zoom > 1.0 && !pinch_active && rl.IsMouseButtonDown(.LEFT) && in_preview {
+	if scrub.zoom > 1.0 && !pinch_active && !birdseye_dragging && rl.IsMouseButtonDown(.LEFT) && in_preview {
 		if d := rl.GetMouseDelta(); d.x != 0 || d.y != 0 {
 			scrub.pan.x += d.x
 			scrub.pan.y += d.y
@@ -984,6 +1009,38 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 			// end the gesture, restore the arrow.
 			middle_pan_active = false
 			rl.SetMouseCursor(.DEFAULT)
+		}
+	}
+
+	// Bird's-eye drag-to-pan (04-09, decision 24): press inside the navigator
+	// panel → pan so the grabbed content point centers in the preview; drag
+	// keeps panning. The grab point maps thumbnail → frame-normalized → pan.
+	be := birdseye_panel_rect(preview_box)
+	if be.width > 0 {
+		if rl.IsMouseButtonPressed(.LEFT) && point_in_box(mouse, be) {
+			birdseye_dragging = true
+		}
+		if birdseye_dragging {
+			if rl.IsMouseButtonDown(.LEFT) {
+				if t := strip_texture(scrub.current_unique); t != nil {
+					tex := t.?
+					sc := min(be.width/f32(tex.width), be.height/f32(tex.height))
+					dw := f32(tex.width)*sc
+					dh := f32(tex.height)*sc
+					ix := be.x + (be.width - dw)*0.5 // thumbnail image origin
+					iy := be.y + (be.height - dh)*0.5
+					fx := min(max((mouse.x - ix) / dw, 0.0), 1.0) // 0..1 across frame
+					fy := min(max((mouse.y - iy) / dh, 0.0), 1.0)
+					// Center that frame point in the preview: pan = -(f-0.5)*drawn.
+					if scrub.last_dw > 0 && scrub.last_dh > 0 {
+						scrub.pan.x = -(fx - 0.5) * scrub.last_dw
+						scrub.pan.y = -(fy - 0.5) * scrub.last_dh
+						clamp_scrub_pan()
+					}
+				}
+			} else {
+				birdseye_dragging = false
+			}
 		}
 	}
 
