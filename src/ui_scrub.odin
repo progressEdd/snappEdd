@@ -322,6 +322,49 @@ set_scrub_zoom :: proc(z: f32) {
 	}
 }
 
+// set_scrub_zoom_at — 04-08 (todo 14): zoom anchored at a screen point
+// (cursor for wheel, gesture midpoint for pinch). The content point under
+// `anchor` stays put while the frame scales — the KoZoomController::setZoom
+// contract (research/krita-wheel-zoom-pan.md §1.4). Keyboard zoom keeps the
+// centered set_scrub_zoom; this is the pointer-gesture convergence point.
+set_scrub_zoom_at :: proc(z: f32, anchor: rl.Vector2) {
+	// "Before" geometry: last drawn frame (fit branch writes these too —
+	// Task 1a), centered at box.center + pan.
+	cx := scrub_preview_box.x + scrub_preview_box.width*0.5
+	cy := scrub_preview_box.y + scrub_preview_box.height*0.5
+	odw := scrub.last_dw
+	odh := scrub.last_dh
+	old_pan := scrub.pan
+
+	set_scrub_zoom(z) // clamp + zoom-exit lifecycle unchanged
+	if scrub.zoom <= 1.0 { return } // back at fit: pan is zero by definition
+
+	// Content point under the anchor, normalized 0..1 across the drawn frame.
+	ux := (anchor.x - cx - old_pan.x)/max(odw, 1.0) + 0.5
+	uy := (anchor.y - cy - old_pan.y)/max(odh, 1.0) + 0.5
+
+	// "After" drawn size — same formula as draw_scrub_preview's zoom branch:
+	// tex.size × sc × eff, eff = min(zoom, max(1/sc, 1)). When full-res is
+	// not loaded yet (first zoom-in frame), scale the fit size by the zoom
+	// ratio instead — the anchor is approximate for exactly one frame and
+	// exact from the next wheel/pinch step on.
+	ndw := odw * scrub.zoom
+	ndh := odh * scrub.zoom
+	if scrub.fullres.id != 0 && scrub_preview_box.width > 0 && scrub_preview_box.height > 0 {
+		sc := min(f32(scrub_preview_box.width)/f32(scrub.fullres.width), f32(scrub_preview_box.height)/f32(scrub.fullres.height))
+		if sc > 0 {
+			eff := min(scrub.zoom, max(1.0/sc, 1.0))
+			ndw = f32(scrub.fullres.width) * sc * eff
+			ndh = f32(scrub.fullres.height) * sc * eff
+		}
+	}
+
+	// Pan that keeps the anchored content point under `anchor`.
+	scrub.pan.x = (anchor.x - cx) - (ux - 0.5) * ndw
+	scrub.pan.y = (anchor.y - cy) - (uy - 0.5) * ndh
+	clamp_scrub_pan()
+}
+
 // unwind_scrub_zoom — Esc's first press: back to fit-to-preview with pan
 // zeroed; the filmstrip keeps browsing from here (decision 13: Esc unwinds
 // zoom before it leaves the view).
@@ -945,6 +988,11 @@ draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
 	sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
 	dw := f32(tex.width)*sc
 	dh := f32(tex.height)*sc
+	// Fit-branch drawn size (04-08): the anchor math in set_scrub_zoom_at
+	// needs a valid "before" geometry even when zooming in from fit — the
+	// zoom branch writes these every frame while zoom > 1.0.
+	scrub.last_dw = dw
+	scrub.last_dh = dh
 	dst := rl.Rectangle{box.x + (box.width - dw)/2, box.y + (box.height - dh)/2, dw, dh}
 	src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
 	rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
