@@ -19,6 +19,7 @@ package app
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import rl "vendor:raylib"
@@ -123,6 +124,22 @@ update_status_text :: proc(c: ^AppState) {
 		status_text = fresh // the previous string is bounded-leaked (one per
 		                   // folder open) — deliberately: never freed while a
 		                   // layout may still reference it.
+	}
+}
+
+// Zoom-pill text (04-10, UIF-13): "NNN%" — percent of ZOOM_DEFAULT. Same
+// Clay-string discipline as status_text above: rebuilt only when the value
+// changes; the previous string is bounded-leaked by design (one small
+// string per distinct zoom value — never freed while a layout may reference
+// it). Text-only per the requirement — no icon glyph.
+zoom_pill_text: string
+zoom_pill_hover: bool = false
+
+update_zoom_pill_text :: proc(c: ^AppState) {
+	pct := int(math.round(c.tile_w / ui(f32(ZOOM_DEFAULT)) * 100.0))
+	fresh := fmt.aprintf("%d%%", pct)
+	if fresh != zoom_pill_text {
+		zoom_pill_text = fresh
 	}
 }
 
@@ -277,6 +294,7 @@ build_gallery :: proc(c: ^AppState) {
 	}
 	cols, total_rows, row_h, tile_h, content_h, viewport_h := grid_metrics(c)
 	update_status_text(c)
+	update_zoom_pill_text(c)
 	n := len(c.entries)
 	// Zoom changes can shrink the content below the current scroll — clamp.
 	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y)
@@ -491,6 +509,26 @@ build_gallery :: proc(c: ^AppState) {
 				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18))})
 			}
 			if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+			// Pill colors (04-10): dark text on the accent hover fill keeps
+			// contrast; idle is light text on COLOR_TILE_BG. Odin has no inline
+			// if-expression — the established precompute pattern (ui_scrub's
+			// `col`) carries the plan's values.
+			pill_bg := COLOR_TILE_BG
+			pill_fg := COLOR_TEXT
+			if zoom_pill_hover {
+				pill_bg = COLOR_ACCENT
+				pill_fg = rl.Color{18, 18, 18, 255}
+			}
+			if clay.UI(clay.ID("zoom_pill"))({
+				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(4)), right = u16(ui(4)), top = u16(ui(4)), bottom = u16(ui(4))}},
+				backgroundColor = clay_color(pill_bg),
+			}) {
+				clay.TextDynamic(zoom_pill_text, {
+					textColor = clay_color(pill_fg),
+					fontSize  = u16(ui(14)),
+					wrapMode  = .None,
+				})
+			}
 			if clay.UI(clay.ID("zoom_slider"))({
 				layout = {sizing = {clay.SizingFixed(ui(f32(SLIDER_W))), clay.SizingFixed(ui(f32(SLIDER_H)))}},
 				custom = {customData = rawptr(&slider_payload)},
@@ -526,11 +564,27 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 			if cmd.id == clay.ID("pick_folder_btn").id && point_in_box(mouse, box) {
 				pick_folder_action(c)
 			}
+			if cmd.id == clay.ID("zoom_pill").id && point_in_box(mouse, box) {
+				c.tile_w = ui(f32(ZOOM_DEFAULT)) // UIF-13: click resets to default
+				c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y) // zoom-out can shrink content
+			}
 		}
 	}
 	if c.view != .Gallery { return }
 	mouse := rl.GetMousePosition()
 	button_down := rl.IsMouseButtonDown(.LEFT)
+
+	// Zoom-pill hover (04-10): per-frame hit-test; the layout reads
+	// zoom_pill_hover for the accent fill.
+	zoom_pill_hover = false
+	for i := i32(0); i < commands.length; i += 1 {
+		cmd := commands.internalArray[i]
+		if cmd.id == clay.ID("zoom_pill").id {
+			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
+			if point_in_box(mouse, box) { zoom_pill_hover = true }
+			break
+		}
+	}
 
 	// Wheel + drag scrolling — app-owned grid_scroll_y (see scroll_by). Touch
 	// drag arrives as a mouse drag through raylib/GLFW: one code path for both
