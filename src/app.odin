@@ -61,18 +61,29 @@ ui_scale: f32 = 1.0
 ui :: proc(base: f32) -> f32 { return base*ui_scale }
 
 detect_ui_scale :: proc() -> f32 {
-	// Override for verifies: exercises scaling on the scale-1 test host.
+	// 04-03: explicit f32 — untyped 0.0 defaults to f64 in this Odin build.
+	scale := f32(0.0)
+	// SNAPPEDD_UI_SCALE: verifies override — exercises scaling on the
+	// scale-1 test host (02-04 Task 1).
 	if s := libc.getenv("SNAPPEDD_UI_SCALE"); s != nil {
-		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v >= 1.0 && v <= 3.0 { return v }
+		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v >= 1.0 && v <= 3.0 { scale = v }
 	}
-	dpi := rl.GetWindowScaleDPI()
-	s := min(dpi.x, dpi.y)
-	// Probe (02-04 Task 1, scratch/scaleprobe.odin): GetWindowScaleDPI()
-	// reports (1.0, 1.0) on this host; the physical-size derivation
-	// (941 mm / 3840 px → ~1.08) is EDID noise on Wayland, not a real scale —
-	// GetWindowScaleDPI stays the single source.
-	if s <= 0 { s = 1.0 }
-	return min(max(s, 1.0), 3.0)
+	if scale == 0 {
+		dpi := rl.GetWindowScaleDPI()
+		scale = min(dpi.x, dpi.y)
+		// Probe (02-04 Task 1, scratch/scaleprobe.odin): the physical-size
+		// derivation (941 mm / 3840 px → ~1.08) is EDID noise on Wayland —
+		// GetWindowScaleDPI stays the single source.
+		if scale <= 0 { scale = 1.0 }
+	}
+	// 04-03 (UIF-01, decision 19): SNAPPEDD_FONT_SCALE multiplies on top of
+	// the detected content scale (and on top of SNAPPEDD_UI_SCALE when both
+	// are set) — manual control for displays where content-scale detection
+	// under-reports. Final clamp [1.0, 3.0] covers both.
+	if s := libc.getenv("SNAPPEDD_FONT_SCALE"); s != nil {
+		if v, _, ok := strconv.parse_f32_prefix(string(s)); ok && v > 0 { scale *= v }
+	}
+	return min(max(scale, 1.0), 3.0)
 }
 
 // App state is owned here; the gallery view (ui_gallery.odin) reads/mutates it.
