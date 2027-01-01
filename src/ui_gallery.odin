@@ -45,10 +45,8 @@ BOTTOM_BAR_H :: 34      // status + slider bar
 GRID_PAD     :: 10      // grid outer padding
 TILE_GAP     :: 8       // gap between tiles in a row
 TILE_ASPECT  :: 1.5     // 3:2 tiles — camera stills and GF9 clips both
-CAPTION_FONT :: 14      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px)
-CAPTION_H    :: 26      // caption block height (lineHeight 20 + childGap 2 + pad 4) —
-                        // must match the tile's laid-out caption block or row_h drifts
-                        // from Clay's real row pitch and the scroll math overscrolls
+CAPTION_FONT :: 17      // readable floor (02-04 decision 3; supersedes 01-04's ≤ 12 px) — 04-03 raise 14→17
+CAPTION_H    :: 32      // caption block height (lineHeight 24 + childGap 2 + pad 4 + 2 slack) — must match the tile's laid-out caption block or row_h drifts
 ZOOM_MIN     :: 96      // slider range (plan: 96–384 px tile width)
 ZOOM_MAX     :: 384
 ZOOM_DEFAULT :: 160
@@ -300,7 +298,7 @@ build_gallery :: proc(c: ^AppState) {
 			},
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
-			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15)), wrapMode = .None})
+			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18)), wrapMode = .None})
 			// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
 			// `if clay.UI(...)` form closes an element (the binding's deferred_none);
 			// a bare statement leaves it open and the next element nests inside it —
@@ -316,7 +314,7 @@ build_gallery :: proc(c: ^AppState) {
 				},
 				backgroundColor = clay_color(COLOR_TILE_BG),
 			}) {
-				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(14))})
+				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
 			}
 		}
 
@@ -362,7 +360,7 @@ build_gallery :: proc(c: ^AppState) {
 						}) {
 							clay.TextDynamic(c.entries[r*cols].date, {
 								textColor = clay_color(COLOR_TEXT),
-								fontSize = u16(ui(14)),
+								fontSize = u16(ui(17)),
 								wrapMode = .None,
 							})
 						}
@@ -400,7 +398,7 @@ build_gallery :: proc(c: ^AppState) {
 									clay.TextDynamic(c.entries[idx].name, {
 										textColor = clay_color(COLOR_TEXT_DIM),
 										fontSize = u16(ui(f32(CAPTION_FONT))),
-										lineHeight = u16(ui(20)),
+										lineHeight = u16(ui(24)),
 										wrapMode = .None,
 										textAlignment = .Center,
 									})
@@ -434,7 +432,7 @@ build_gallery :: proc(c: ^AppState) {
 			backgroundColor = clay_color(COLOR_BAR),
 		}) {
 			if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
-				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15))})
+				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18))})
 			}
 			if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
 			if clay.UI(clay.ID("zoom_slider"))({
@@ -622,7 +620,7 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 		ext_c, cerr := strings.clone_to_cstring(ext)
 		if cerr == nil {
 			defer mem.free(rawptr(ext_c))
-			sz := ui(15)
+			sz := ui(18)
 			tw := rl.MeasureTextEx(font, ext_c, sz, 1).x
 			rl.DrawTextEx(font, ext_c, rl.Vector2{box.x + (box.width - tw)/2, box.y + (box.height - sz)/2}, sz, 1, COLOR_TEXT_DIM)
 		}
@@ -833,7 +831,7 @@ draw_prompt_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	path_c, _ := strings.clone_to_cstring(path)
 	defer mem.free(rawptr(path_c))
 	tx := box.x + ui(8)
-	sz := ui(15) // prompt text size — caret ty math reads the same var
+	sz := ui(18) // prompt text size — caret ty math reads the same var
 	ty := box.y + (box.height - sz) / 2
 	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, sz, 1, COLOR_TEXT)
 	// caret — 2 Hz blink, one line-height tall inside the box
@@ -859,7 +857,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 		backgroundColor = clay_color(COLOR_BACKGROUND),
 	}) {
 		clay.TextStatic("snappEdd", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(40))})
-		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(16))})
+		clay.TextStatic("Open photo folder", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(19))})
 		// prompt_box — typed path; the overlay pass draws the whole box
 		// (background + text + caret). No Clay backgroundColor: Clay emits the
 		// custom command BEFORE the element's background rect, so a Clay-drawn
@@ -881,7 +879,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 			},
 			backgroundColor = clay_color(COLOR_ACCENT),
 		}) {
-			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(15))})
+			clay.TextStatic("Open", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(18))})
 		}
 		if clay.UI(clay.ID("prompt_status"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 			status := c.prompt_error
@@ -890,7 +888,7 @@ build_folder_prompt :: proc(c: ^AppState) {
 				status = "type a folder path, then press Open or Enter"
 				col = COLOR_TEXT_DIM
 			}
-			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = u16(ui(14))})
+			clay.TextDynamic(status, {textColor = clay_color(col), fontSize = u16(ui(17))})
 		}
 	}
 }

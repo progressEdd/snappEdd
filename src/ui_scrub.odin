@@ -413,7 +413,7 @@ build_scrub :: proc(c: ^AppState) {
 		}) {
 			if clay.UI(clay.ID("scrub_clip_name"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
 				clay.TextDynamic(scrub_basename(scrub.clip_path), {
-					textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(15)), wrapMode = .None,
+					textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18)), wrapMode = .None,
 				})
 			}
 			if clay.UI(clay.ID("top_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
@@ -429,7 +429,7 @@ build_scrub :: proc(c: ^AppState) {
 				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(14)), right = u16(ui(14)), top = u16(ui(4)), bottom = u16(ui(4))}},
 				backgroundColor = clay_color(COLOR_ACCENT),
 			}) {
-				clay.TextStatic("Save", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(15))})
+				clay.TextStatic("Save", {textColor = clay_color(COLOR_BACKGROUND), fontSize = u16(ui(18))})
 			}
 		}
 
@@ -468,25 +468,25 @@ build_scrub :: proc(c: ^AppState) {
 				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
 				backgroundColor = clay_color(COLOR_BAR),
 			}) {
-				clay.TextStatic("ROT CCW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13))})
+				clay.TextStatic("ROT CCW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(16))})
 			}
 			if clay.UI(clay.ID("xform_rot_cw"))({
 				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
 				backgroundColor = clay_color(COLOR_BAR),
 			}) {
-				clay.TextStatic("ROT CW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(13))})
+				clay.TextStatic("ROT CW", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(16))})
 			}
 			if clay.UI(clay.ID("xform_mirror"))({
 				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
 				backgroundColor = clay_color(mir_bg),
 			}) {
-				clay.TextStatic("MIRROR", {textColor = clay_color(mir_fg), fontSize = u16(ui(13))})
+				clay.TextStatic("MIRROR", {textColor = clay_color(mir_fg), fontSize = u16(ui(16))})
 			}
 			if clay.UI(clay.ID("xform_flip"))({
 				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(12)), right = u16(ui(12)), top = u16(ui(3)), bottom = u16(ui(3))}, childAlignment = {x = .Center, y = .Center}},
 				backgroundColor = clay_color(flip_bg),
 			}) {
-				clay.TextStatic("FLIP", {textColor = clay_color(flip_fg), fontSize = u16(ui(13))})
+				clay.TextStatic("FLIP", {textColor = clay_color(flip_fg), fontSize = u16(ui(16))})
 			}
 		}
 
@@ -536,7 +536,7 @@ build_scrub :: proc(c: ^AppState) {
 							if math.abs(scrub.tilts[scrub.uniques[slot]]) <= LEVEL_BADGE_TILT_DEG {
 								col = COLOR_ACCENT
 							}
-							clay.TextDynamic(label, {textColor = clay_color(col), fontSize = u16(ui(12)), wrapMode = .None})
+							clay.TextDynamic(label, {textColor = clay_color(col), fontSize = u16(ui(15)), wrapMode = .None})
 						}
 						if clay.UI(clay.ID_LOCAL("strip_thumb"))({
 							layout = {sizing = {clay.SizingFixed(ui(f32(STRIP_TILE_W - 4))), clay.SizingFixed(ui(f32(STRIP_TILE_H)))}},
@@ -558,7 +558,7 @@ build_scrub :: proc(c: ^AppState) {
 		}) {
 			col := COLOR_TEXT
 			if scrub.status_error != "" { col = COLOR_ERROR }
-			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = u16(ui(14)), wrapMode = .None})
+			clay.TextDynamic(scrub_status_text, {textColor = clay_color(col), fontSize = u16(ui(17)), wrapMode = .None})
 		}
 	}
 }
@@ -928,7 +928,7 @@ draw_scrub_output_box :: proc(c: ^AppState, box: rl.Rectangle) {
 	path_c, _ := strings.clone_to_cstring(path)
 	defer mem.free(rawptr(path_c))
 	tx := box.x + ui(8)
-	sz := ui(14) // output-field text size — caret ty math reads the same var
+	sz := ui(17) // output-field text size — caret ty math reads the same var
 	ty := box.y + (box.height - sz) / 2
 	rl.DrawTextEx(font, path_c, rl.Vector2{tx, ty}, sz, 1, COLOR_TEXT)
 	if scrub.output_focus && int(rl.GetTime()*2)%2 == 0 {
