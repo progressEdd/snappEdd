@@ -326,7 +326,13 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		stbi_image_free(data)
 		defer delete(buf)
 		out, tw, th := scale_box(buf, iw, ih, 4, i32(thumb_decode_w()))
-		return out, tw, th, true
+		// 04-06 (decision 26): EXIF orientation then user transform, at thumb
+		// resolution. The identity path returns `out` ALIASED — freeing it
+		// unconditionally would dangle the return, so delete only when a
+		// transform pass produced a fresh buffer.
+		out2, tw2, th2 := apply_display_transform(e.path, e.kind, out, tw, th)
+		if rawptr(&out2[0]) != rawptr(&out[0]) { delete(out) }
+		return out2, tw2, th2, true
 	case .MP4:
 		// First frame at native res (01-02 decode module), then downscale.
 		// Container open + h264 frame-0 decode dominate; measured ≈ 100–150 ms.
@@ -334,11 +340,38 @@ decode_thumb_rgba :: proc(e: Entry) -> (rgba: []u8, w, h: i32, ok: bool) {
 		if err != "" { return nil, 0, 0, false }
 		defer delete(frame.rgb)
 		out, tw, th := scale_box(frame.rgb, frame.width, frame.height, 3, i32(thumb_decode_w()))
-		return out, tw, th, true
+		// 04-06 (decision 26): see the .JPG arm — alias-safe delete.
+		out2, tw2, th2 := apply_display_transform(e.path, e.kind, out, tw, th)
+		if rawptr(&out2[0]) != rawptr(&out[0]) { delete(out) }
+		return out2, tw2, th2, true
 	case .Other:
 		return nil, 0, 0, false
 	}
 	return nil, 0, 0, false
+}
+
+// apply_display_transform — EXIF orientation then user transform, at thumb
+// resolution (04-06, decision 26 parity with the scrub view). Identity when
+// the file is upright and untransformed — the 99.9% path costs one map lookup
+// pair and nothing else. Input is RGBA32 (scale_box output); transform_frame_rgb
+// accepts 3 or 4 channels, so no conversion.
+apply_display_transform :: proc(path: string, kind: MediaKind, rgba: []u8, w, h: i32) -> ([]u8, i32, i32) {
+	orient := orientation_to_transform(entry_orientation(path, kind))
+	user := transform_for(path)
+	if transform_is_identity(orient) && transform_is_identity(user) { return rgba, w, h }
+	out := rgba
+	cur_w, cur_h := w, h
+	if !transform_is_identity(orient) {
+		// transform_frame_rgb returns int dims — narrow explicitly (Odin has
+		// no implicit int→i32 in multi-assign).
+		o2, ow, oh := transform_frame_rgb(out, int(cur_w), int(cur_h), orient)
+		out, cur_w, cur_h = o2, i32(ow), i32(oh)
+	}
+	if !transform_is_identity(user) {
+		o2, ow, oh := transform_frame_rgb(out, int(cur_w), int(cur_h), user)
+		out, cur_w, cur_h = o2, i32(ow), i32(oh)
+	}
+	return out, cur_w, cur_h
 }
 
 // scale_box box-downsamples src (src_w × src_h pixels, `channels` bytes each)
