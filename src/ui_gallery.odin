@@ -517,9 +517,17 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 	// tile click, so dragging and clicking coexist.
 	in_grid := mouse.y >= ui(f32(BREADCRUMB_H)) && mouse.y < f32(rl.GetScreenHeight()) - ui(f32(BOTTOM_BAR_H))
 	if in_grid {
+		// Ctrl+wheel: cursor-anchored zoom (04-07, decision 25) — same modifier
+		// vocabulary as the scrub view's zoom (Ctrl+Plus/Minus) and Krita's
+		// wheel-zoom convention. Plain wheel keeps scrolling.
 		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
-			_, _, row_h, _, _, _ := grid_metrics(c)
-			scroll_by(c, -wheel * 3 * row_h) // three rows per notch
+			if rl.IsKeyDown(.LEFT_CONTROL) || rl.IsKeyDown(.RIGHT_CONTROL) {
+				factor := wheel > 0 ? f32(1.15) : f32(1.0) / f32(1.15)
+				gallery_zoom_at(c, c.tile_w * factor, mouse)
+			} else {
+				_, _, row_h, _, _, _ := grid_metrics(c)
+				scroll_by(c, -wheel * 3 * row_h) // three rows per notch
+			}
 		}
 		if button_down {
 			if d := rl.GetMouseDelta(); d.y != 0 {
@@ -755,6 +763,43 @@ select_index :: proc(c: ^AppState, i: int) {
 // zoom_step — +/- key zoom: one scaled ZOOM_STEP px toward zoom_min()/zoom_max().
 zoom_step :: proc(c: ^AppState, dir: int) {
 	c.tile_w = min(max(c.tile_w + f32(dir)*ui(f32(ZOOM_STEP)), zoom_min()), zoom_max())
+}
+
+// gallery_zoom_at (04-07, decision 25): set tile width to `want` (clamped to
+// [zoom_min(), zoom_max()]) while keeping the row under `anchor` pinned at
+// the same screen y. Vertical anchor only — the grid scrolls vertically;
+// columns re-wrap with no horizontal scroll to anchor. The row under the
+// cursor is found by walking grid_row_top (the same mapping build_gallery
+// emits with), its fractional offset within the row is preserved across the
+// row_h change, and grid_scroll_y is re-solved so the row stays put.
+gallery_zoom_at :: proc(c: ^AppState, want: f32, anchor: rl.Vector2) {
+	old_w := c.tile_w
+	new_w := min(max(want, zoom_min()), zoom_max())
+	if new_w == old_w { return }
+
+	_, _, row_h_old, _, _, _ := grid_metrics(c)
+
+	// Row under the anchor: screen y → grid-content y, then walk the
+	// monotonic grid_row_top mapping for the row index.
+	anchor_grid_y := anchor.y - ui(f32(BREADCRUMB_H)) + c.grid_scroll_y
+	row := 0
+	for r := 0; r < 4096; r += 1 {
+		if grid_row_top(c, r) > anchor_grid_y { row = max(0, r - 1); break }
+	}
+	row_top_old := grid_row_top(c, row)
+	frac := (anchor_grid_y - row_top_old) / row_h_old // 0..1 within the row
+
+	// Apply the zoom. Every row above the anchor grows by Δrow_h in grid
+	// space, so the anchor row's own top moves too — re-locate it with
+	// grid_row_top AFTER the width change and keep the cursor's fractional
+	// offset within the row pinned at the anchor's screen y (04-07: the
+	// plan's row_top_old + frac·Δrow_h form measured a 216 px row jump over a
+	// 5-notch gesture — it dropped the r·Δrow_h shift of every row above —
+	// so the anchor re-solves against the new row top instead).
+	c.tile_w = new_w
+	_, _, row_h_new, _, _, _ := grid_metrics(c)
+	target_grid_y := grid_row_top(c, row) + frac * row_h_new
+	c.grid_scroll_y = clamp_scroll_y(c, target_grid_y - (anchor.y - ui(f32(BREADCRUMB_H))))
 }
 
 // enter_open_selected — Enter on the selection: MP4 raises the open request,
