@@ -763,11 +763,12 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	scrub_preview_box = preview_box
 	in_preview := point_in_box(mouse, preview_box)
 
-	// Ctrl+wheel — wheel-down = zoom IN (research/context phrasing):
-	// zoom *= pow(1.25, -wheel.y), wheel.y = rl.GetMouseWheelMove().
+	// Ctrl+wheel — Krita direction (04-08, todo 14): wheel UP = zoom IN
+	// (research/krita-wheel-zoom-pan.md §1.1), anchored at the cursor —
+	// the content point under the pointer stays put (§1.4).
 	if rl.IsKeyDown(.LEFT_CONTROL) && in_preview {
 		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
-			set_scrub_zoom(scrub.zoom * math.pow(1.25, -wheel))
+			set_scrub_zoom_at(scrub.zoom * math.pow(1.25, wheel), mouse)
 		}
 	}
 
@@ -783,7 +784,9 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 		if point_in_box(p0, preview_box) && point_in_box(p1, preview_box) {
 			pinch_active = true
 			if scrub.pinch_dist > 0 && dist > 0 {
-				set_scrub_zoom(scrub.zoom * dist / scrub.pinch_dist)
+				// Anchor at the gesture midpoint (04-08, todo 14).
+				mid := rl.Vector2{(p0.x + p1.x)*0.5, (p0.y + p1.y)*0.5}
+				set_scrub_zoom_at(scrub.zoom * dist / scrub.pinch_dist, mid)
 			}
 			scrub.pinch_dist = dist
 		} else {
