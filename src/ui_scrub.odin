@@ -90,6 +90,8 @@ ScrubSession :: struct {
 	fullres:     rl.Texture2D, // lazy full-res texture for the current frame (id 0 = none)
 	fullres_idx: int,    // clip frame index fullres belongs to (-1 = none)
 	pinch_dist:  f32,     // pinch gesture: last inter-point distance (≤ 0 = no gesture)
+	loading:     bool,      // clip open in progress — worker decoding (04-02)
+	f0_tex:      rl.Texture2D, // frame-0 placeholder texture (id 0 = none)
 	last_dw:     f32,     // last drawn zoomed-frame width (px) — the pan-clamp bound
 	last_dh:     f32,     // last drawn zoomed-frame height (px)
 }
@@ -140,24 +142,40 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.zoom = 1.0
 	scrub.pan = rl.Vector2{0, 0}
 	scrub.pinch_dist = 0
+	scrub.loading = false // (the async branch below sets it true on a cache miss)
 	release_scrub_fullres() // clip change frees the lazy full-res slot (Task 2)
+	release_scrub_f0()       // clip change frees the frame-0 placeholder slot (04-02)
 	scrub.output_field = folder_of(c.scrub_path) // pre-filled with the clip's folder
 	scrub.output_focus = false
 	scrub.status_error = ""
 	scrub.saved_name = ""
 
-	strip := preview_for(&preview_cache, c.scrub_path, SCRUB_PREVIEW_W)
-	if strip == nil {
-		scrub.strip = nil
-		scrub.status_error = fmt.aprintf("decode failed: %s", scrub_basename(c.scrub_path))
-		return
+	// 04-02 (UIF-03): cache hit → initialize now; miss → the worker decodes
+	// (frame-0 placeholder first, full strip after) and collect initializes
+	// the session via scrub_strip_ready. No main-thread decode, ever.
+	if strip, ok := preview_cache_get(&preview_cache, c.scrub_path); ok {
+		scrub_strip_ready(c)
+	} else {
+		scrub.loading = true
+		scrub.status_error = fmt.aprintf("loading %s…", scrub_basename(c.scrub_path))
+		preview_request(c.scrub_path)
 	}
+}
+
+// scrub_strip_ready — initialize the session from the cached strip: uniques,
+// level badges, tilts, and the per-slot tilt labels (one fmt.aprintf per
+// unique slot, called once per clip — Clay's measure cache holds the string
+// pointers). Called from ensure_scrub_clip on a cache hit and from
+// preview_worker_collect when the worker's strip lands (04-02).
+scrub_strip_ready :: proc(c: ^AppState) {
+	strip, ok := preview_cache_get(&preview_cache, c.scrub_path)
+	if !ok { return }
+	scrub.loading = false
+	scrub.status_error = ""
 	scrub.strip = strip
 	scrub.uniques = unique_frame_indices(strip)
 	scrub.badges = level_badges(strip, scrub.uniques)
 	scrub.tilts = frame_tilts(strip, scrub.uniques)
-	// Tilt labels: one fmt.aprintf per unique slot, clip-change only (see
-	// strip_tilt_labels above).
 	strip_tilt_labels = make([dynamic]string, 0, len(scrub.uniques))
 	for slot := 0; slot < len(scrub.uniques); slot += 1 {
 		t := scrub.tilts[scrub.uniques[slot]]
@@ -260,6 +278,13 @@ release_scrub_fullres :: proc() {
 	scrub.fullres_idx = -1
 }
 
+// release_scrub_f0 — unload the frame-0 placeholder slot (idempotent, id-0
+// safe). Called on clip change and once the full strip lands.
+release_scrub_f0 :: proc() {
+	if scrub.f0_tex.id != 0 { rl.UnloadTexture(scrub.f0_tex) }
+	scrub.f0_tex = rl.Texture2D{}
+}
+
 // ---------------------------------------------------------------------------
 // Zoom/pan (VFX-06, 03-06 Task 1): in-place zoom inside the scrub view — no
 // new screen (CONTEXT decision 13). Inputs: Ctrl+wheel and two-finger pinch
@@ -339,6 +364,8 @@ update_scrub_status :: proc() {
 		if scrub.saved_name != "" {
 			fresh = fmt.aprintf("%s · saved %s", fresh, scrub.saved_name)
 		}
+	} else if scrub.loading {
+		fresh = "loading clip…"
 	} else {
 		fresh = scrub_basename(scrub.clip_path)
 	}
@@ -807,7 +834,23 @@ draw_scrub_custom :: proc(c: ^AppState, command: clay.RenderCommand) {
 // keeps drawing 720 px strip textures as today — the full-res slot is
 // zoom-view-only.
 draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
-	if len(scrub.uniques) == 0 { return }
+	if len(scrub.uniques) == 0 {
+		// 04-02: strip still decoding — show the frame-0 placeholder
+		// (letterboxed, transform applied at upload) or the neutral box.
+		if scrub.f0_tex.id != 0 {
+			tex := scrub.f0_tex
+			sc := min(box.width/f32(tex.width), box.height/f32(tex.height))
+			dw, dh := f32(tex.width)*sc, f32(tex.height)*sc
+			dst := rl.Rectangle{box.x + (box.width - dw)/2, box.y + (box.height - dh)/2, dw, dh}
+			src := rl.Rectangle{0, 0, f32(tex.width), f32(tex.height)}
+			rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
+			rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+			rl.EndScissorMode()
+		} else {
+			rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
+		}
+		return
+	}
 	if scrub.zoom > 1.0 {
 		if t := ensure_fullres(c); t != nil {
 			tex := t.?
