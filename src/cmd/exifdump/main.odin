@@ -2,7 +2,10 @@ package main
 
 // exifdump — headless harness for the EXIF lift layer (src/exif.odin).
 //
-//   exifdump <file.MP4|file.JPG>
+//   exifdump <file.MP4|file.JPG>   → APP1 segment on stdout, diagnostics (incl.
+//                                    `orientation: <v>`, 04-06) on stderr
+//   exifdump <dir>                  → corpus mode: `orientation: <v>` per media
+//                                    file on stdout (04-06 Task 1 verify)
 //
 // Writes the extracted APP1 segment (FFE1 + len16 + payload, payload
 // starting "Exif\0\0") as raw bytes to stdout; diagnostics (segment length,
@@ -44,9 +47,34 @@ hex_prefix :: proc(b: []u8) -> string {
 	return string(buf[:])
 }
 
+// corpus_mode — directory argument: print `orientation: <v>` per media file
+// (extension-classified via app.ext_kind; non-media files skipped). Exit 0.
+corpus_mode :: proc(dir: string) {
+	fis, derr := os.read_directory_by_path(dir, -1, context.allocator)
+	if derr != nil do fail(fmt.aprintf("cannot read directory: %v", derr))
+	for fi in fis {
+		if fi.type != .Regular { continue }
+		kind := app.ext_kind(fi.name)
+		if kind == app.MediaKind.Other { continue }
+		path, jerr := os.join_path([]string{dir, fi.name}, context.allocator)
+		if jerr != nil { continue }
+		o := app.read_orientation(path, kind)
+		fmt.printf("orientation: %d\t%s\n", o, fi.name)
+		delete(path)
+	}
+	os.file_info_slice_delete(fis, context.allocator)
+}
+
 main :: proc() {
 	args := os.args
 	if len(args) < 2 do usage()
+
+	// Directory argument → corpus mode (04-06 Task 1 verify shape).
+	st, serr := os.stat(args[1], context.allocator)
+	if serr == nil && st.type == .Directory {
+		corpus_mode(args[1])
+		return
+	}
 
 	data, err := app.read_whole_file(args[1])
 	if err != "" do fail(err)
@@ -64,6 +92,11 @@ main :: proc() {
 	// Diagnostics → stderr; the raw segment → stdout (see header comment).
 	fmt.eprintf("source=%s app1_segment_len=%d payload_prefix=%s\n",
 		args[1], len(app1), hex_prefix(app1[4:min(4+12, len(app1))]))
+	// 04-06 Task 1: the Orientation fact, one line (kind from the same magic
+	// probe the APP1 lift above uses: FFD8 → JPG, else the MP4/PANA path).
+	kind := app.MediaKind.MP4
+	if is_jpeg { kind = app.MediaKind.JPG }
+	fmt.eprintf("orientation: %d\n", app.read_orientation(args[1], kind))
 	if len(app1) < 8 || app1[4] != 'E' || app1[5] != 'x' || app1[6] != 'i' || app1[7] != 'f' {
 		fmt.eprintln("exifdump warning: APP1 payload does not start with 'Exif\\0\\0'")
 	}

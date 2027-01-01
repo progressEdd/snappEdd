@@ -14,6 +14,7 @@ package app
 
 import "core:fmt"
 import "core:os"
+import "core:sync"
 
 // ISO base-media box-type fourcc tags (big-endian).
 BOX_MOOV :: 0x6d6f6f76 // 'moov'
@@ -133,13 +134,16 @@ parse_datetime_original :: proc(app1: []u8) -> Maybe(string) {
 	return fmt.aprintf("%s-%s-%s", string(d[0:4]), string(d[5:7]), string(d[8:10]))
 }
 
-// TIFF IFD tags walked by parse_datetime_original.
+// TIFF IFD tags walked by parse_datetime_original / parse_exif_orientation.
 TAG_EXIF_SUBIFD       :: 0x8769 // ExifSubIFD pointer (IFD0 → SubIFD)
 TAG_DATETIME_ORIGINAL :: 0x9003 // DateTimeOriginal "YYYY:MM:DD HH:MM:SS\0"
+TAG_ORIENTATION     :: 0x0112 // Orientation (IFD0, SHORT count-1)
 
-// TIFF field types (only the two the date walk cares about).
+// TIFF field types (the two the date walk cares about, plus SHORT for the
+// Orientation walk — 04-06).
 TIFF_TYPE_ASCII :: 2
 TIFF_TYPE_LONG  :: 4
+TIFF_TYPE_SHORT     :: 3      // 16-bit unsigned (the date walk never needed it)
 
 // Endian-aware TIFF field readers; -1 signals an out-of-bounds offset.
 tiff_u16 :: proc(t: []u8, off: int, le: bool) -> int {
@@ -173,6 +177,89 @@ ifd_find_tag :: proc(t: []u8, ifd: int, le: bool, tag: u16) -> (typ: u16, count,
 		}
 	}
 	return
+}
+
+// ---------------------------------------------------------------------------
+// EXIF Orientation (04-06): tag 0x0112 out of a lifted APP1 segment — the
+// upright-display fact the gallery thumb path needs for gallery↔scrub parity.
+// ---------------------------------------------------------------------------
+
+// parse_exif_orientation — Orientation (0x0112, SHORT count-1) from a lifted
+// APP1 segment (same input shape as parse_datetime_original: FFE1 wrapper
+// optional, "Exif\0\0" optional). Returns 1–8; 0 when absent/malformed.
+parse_exif_orientation :: proc(app1: []u8) -> i32 {
+	// Same wrapper skip as parse_datetime_original: FFE1 + 2-byte length,
+	// then "Exif\0\0"; a bare TIFF is accepted too.
+	p := 0
+	if len(app1) >= 4 && app1[0] == 0xff && app1[1] == 0xe1 { p = 4 }
+	if len(app1) >= p+6 && app1[p] == 'E' && app1[p+1] == 'x' && app1[p+2] == 'i' &&
+		app1[p+3] == 'f' && app1[p+4] == 0 && app1[p+5] == 0 {
+		p += 6
+	}
+	if p < 0 || p+8 > len(app1) { return 0 }
+	t := app1[p:]
+	le := false
+	if t[0] == 'I' && t[1] == 'I' {
+		le = true
+	} else if t[0] == 'M' && t[1] == 'M' {
+		le = false
+	} else {
+		return 0
+	}
+	ifd0 := tiff_u32(t, 4, le)
+	if ifd0 < 0 { return 0 }
+	typ, cnt, _, entry_off, found := ifd_find_tag(t, ifd0, le, TAG_ORIENTATION)
+	if found && typ == TIFF_TYPE_SHORT && cnt == 1 {
+		// SHORT count-1: the value is the first u16 of the entry's 4-byte
+		// field (entry_off+8) — not the u32 ifd_find_tag returns.
+		v := tiff_u16(t, entry_off+8, le)
+		if v >= 1 && v <= 8 { return i32(v) }
+	}
+	return 0
+}
+
+// read_orientation — EXIF Orientation for path: the tag's value (1–8), or 1
+// when the file carries no EXIF / no Orientation tag (callers treat "absent"
+// and "upright" identically). Bounded head reads only — the gallery scan
+// path must never whole-file-read (03-07 rule):
+//   JPG: read_head(path, JPG_HEAD_CAP) → find_jpeg_app1 → parse.
+//   MP4: read_head(path, MP4_HEAD_CAP) → find_pana_app1 → parse.
+read_orientation :: proc(path: string, kind: MediaKind) -> i32 {
+	switch kind {
+	case .JPG:
+		data, err := read_head(path, JPG_HEAD_CAP)
+		if err != "" { return 1 }
+		defer delete(data)
+		if app1 := find_jpeg_app1(data); app1 != nil {
+			if o := parse_exif_orientation(app1); o != 0 { return o }
+		}
+	case .MP4:
+		data, err := read_head(path, MP4_HEAD_CAP)
+		if err != "" { return 1 }
+		defer delete(data)
+		if app1 := find_pana_app1(data); app1 != nil {
+			if o := parse_exif_orientation(app1); o != 0 { return o }
+		}
+	case .Other:
+	}
+	return 1
+}
+
+// orientation_cache — path → Orientation, session-lifetime (immutable per
+// file, bounded by files-per-session, no eviction). The thumb worker reads
+// this off the main thread — Odin maps are NOT thread-safe, so the cache is
+// guarded by a mutex (04-06 Task 3 threading note).
+orientation_cache: map[string]i32
+orientation_cache_mutex: sync.Mutex
+
+entry_orientation :: proc(path: string, kind: MediaKind) -> i32 {
+	sync.mutex_lock(&orientation_cache_mutex)
+	defer sync.mutex_unlock(&orientation_cache_mutex)
+	if orientation_cache == nil { orientation_cache = make(map[string]i32) }
+	if o, ok := orientation_cache[path]; ok { return o }
+	o := read_orientation(path, kind)
+	orientation_cache[path] = o
+	return o
 }
 
 // ---------------------------------------------------------------------------
