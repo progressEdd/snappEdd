@@ -434,53 +434,52 @@ PreviewCache :: struct {
 	order:   [dynamic]string,    // insertion order; front = oldest (evicted first)
 }
 
+// preview_cache_get — cache lookup without decoding. ok=false means "miss —
+// the caller decides whether to decode synchronously or request the worker"
+// (04-02: the scrub view requests; preview_for and the harnesses decode).
+preview_cache_get :: proc(c: ^PreviewCache, clip_path: string) -> ([]Frame, bool) {
+	if c.entries == nil { return nil, false }
+	if frames, ok := c.entries[clip_path]; ok { return frames, true }
+	return nil, false
+}
+
+// preview_cache_insert — insert a decoded strip + run the cap eviction. The
+// frames are MOVED into the cache (the caller must not free them). Used by
+// preview_for (decode-on-miss) and by preview_worker_collect (04-02: the
+// worker decodes off-thread, the main thread inserts + evicts here).
+preview_cache_insert :: proc(c: ^PreviewCache, clip_path: string, frames: []Frame) {
+	if c.entries == nil { c.entries = make(map[string][]Frame) }
+	if _, exists := c.entries[clip_path]; exists { return } // never duplicate
+	c.entries[clip_path] = frames
+	append(&c.order, clip_path)
+	// Evict oldest-inserted beyond the cap (insertion-order LRU, v1). The
+	// eviction body is the 04-01 map-rebuild form — single-key delete is a
+	// double-free hazard in this Odin build.
+	for len(c.order) > PREVIEW_CACHE_CAP {
+		oldest := c.order[0]
+		if old, ok := c.entries[oldest]; ok {
+			for i := 0; i < len(old); i += 1 { delete(old[i].rgb) }
+			delete(old)
+			fresh := make(map[string][]Frame)
+			for k, v in c.entries { if k != oldest { fresh[k] = v } }
+			delete(c.entries)
+			c.entries = fresh
+		}
+		trimmed := make([dynamic]string, 0, PREVIEW_CACHE_CAP)
+		for i := 1; i < len(c.order); i += 1 { append(&trimmed, c.order[i]) }
+		delete(c.order)
+		c.order = trimmed
+	}
+}
+
 // preview_for returns the cached preview strip for clip_path, decoding on the
 // first request (decode-on-miss). Repeated calls for the same path return the
 // identical backing slice (no re-decode) — machine-checked by `decodedump cache`.
 preview_for :: proc(c: ^PreviewCache, clip_path: string, width: i32 = 720) -> []Frame {
-	if c.entries == nil {
-		c.entries = make(map[string][]Frame)
-	}
-	// Cache hit — identical backing slice, no decode.
-	if frames, ok := c.entries[clip_path]; ok {
-		return frames
-	}
-	// Decode-on-miss.
+	if frames, ok := preview_cache_get(c, clip_path); ok { return frames }
 	frames, err := decode_clip_preview(clip_path, width)
-	if err != "" {
-		return nil
-	}
-	c.entries[clip_path] = frames
-	append(&c.order, clip_path)
-	// Evict oldest-inserted beyond the cap (insertion-order LRU, v1).
-	for len(c.order) > PREVIEW_CACHE_CAP {
-		oldest := c.order[0]
-		if old, ok := c.entries[oldest]; ok {
-			for i := 0; i < len(old); i += 1 {
-				delete(old[i].rgb)
-			}
-			delete(old)
-			// 04-01 (UIF-03): the old `delete(c.entries[oldest])` resolved to
-			// delete_slice on the map value — a DOUBLE FREE of the []Frame
-			// backing that delete(old) above just freed (04-RESEARCH Q1:
-			// free(): invalid pointer SIGABRT on the 9th distinct clip open).
-			// Odin maps have no single-key delete — rebuild without the key
-			// (thumb_pending_clear / evict_thumbs_beyond_cap pattern).
-			fresh := make(map[string][]Frame)
-			for k, v in c.entries {
-				if k != oldest { fresh[k] = v }
-			}
-			delete(c.entries)
-			c.entries = fresh
-		}
-		// Rebuild order without the front (cap is tiny; eviction is rare).
-		trimmed := make([dynamic]string, 0, PREVIEW_CACHE_CAP)
-		for i := 1; i < len(c.order); i += 1 {
-			append(&trimmed, c.order[i])
-		}
-		delete(c.order)
-		c.order = trimmed
-	}
+	if err != "" { return nil }
+	preview_cache_insert(c, clip_path, frames)
 	return frames
 }
 
