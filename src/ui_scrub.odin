@@ -527,9 +527,22 @@ build_scrub :: proc(c: ^AppState) {
 							layout = {
 								sizing = {clay.SizingPercent(1.0), clay.SizingFixed(ui(f32(DOT_ROW_H)))},
 								childAlignment = {x = .Right, y = .Center},
+								childGap = u16(ui(3)),
 								padding = {right = u16(ui(4))},
 							},
 						}) {
+							// 04-04 (UIF-04, decision 17): the blue level dot —
+							// accent-filled when the frame is level (badged by
+							// level_badges: |tilt| ≤ 5°, ≤ 3 per clip), dim
+							// otherwise. Same 8 px square vocabulary as the
+							// pre-phase-03 badge_dot; the tilt label stays.
+							badged := slot in scrub.badges
+							dot_col := COLOR_TEXT_DIM
+							if badged { dot_col = COLOR_ACCENT }
+							if clay.UI(clay.ID_LOCAL("level_dot", u32(slot)))({
+								layout = {sizing = {clay.SizingFixed(ui(8)), clay.SizingFixed(ui(8))}},
+								backgroundColor = clay_color(dot_col),
+							}) {}
 							label := ""
 							if slot < len(strip_tilt_labels) { label = strip_tilt_labels[slot] }
 							col := COLOR_TEXT_DIM
