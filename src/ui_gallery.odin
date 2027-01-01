@@ -628,9 +628,9 @@ draw_custom_command :: proc(c: ^AppState, command: clay.RenderCommand) {
 	}
 }
 
-// draw_tile renders one thumbnail: the decoded texture (aspect-fit) or a
-// neutral placeholder, then the video/still border (SNAP-13) and the
-// selection outline.
+// draw_tile renders one thumbnail: the decoded texture (centered cover-crop,
+// 04-06 decision 21) or a neutral placeholder, then the video/still border
+// (SNAP-13) and the selection outline.
 draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 	if ti.index < 0 || ti.index >= len(c.entries) {
 		rl.DrawRectangleRec(box, COLOR_PLACEHOLDER)
@@ -653,13 +653,30 @@ draw_tile :: proc(c: ^AppState, ti: ^TileInfo, box: rl.Rectangle) {
 		}
 	} else {
 		t := tex.?
-		// Aspect-fit the thumbnail inside the tile box.
-		sc := min(box.width/f32(t.width), box.height/f32(t.height))
-		dw := f32(t.width)*sc
-		dh := f32(t.height)*sc
-		dst := rl.Rectangle{box.x + (box.width - dw)/2, box.y + (box.height - dh)/2, dw, dh}
+		// Cover-crop (04-06, decision 21): fill the tile box, cropping the
+		// overflow symmetrically — portrait photos fill the landscape tile
+		// instead of letterboxing. Source rect = the largest box with the
+		// TILE aspect that fits inside the texture; DrawTexturePro scales it
+		// onto the full box; scissor clips nothing (the dst == box), but keep
+		// the scissor for safety during future zoom work.
+		aspect := box.width / box.height
+		tex_aspect := f32(t.width) / f32(t.height)
 		src := rl.Rectangle{0, 0, f32(t.width), f32(t.height)}
+		if tex_aspect > aspect {
+			// Texture wider than tile: crop left/right.
+			cw := f32(t.height) * aspect
+			src.x = (f32(t.width) - cw) / 2
+			src.width = cw
+		} else if tex_aspect < aspect {
+			// Texture taller than tile (portrait): crop top/bottom.
+			ch := f32(t.width) / aspect
+			src.y = (f32(t.height) - ch) / 2
+			src.height = ch
+		}
+		dst := rl.Rectangle{box.x, box.y, box.width, box.height}
+		rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
 		rl.DrawTexturePro(t, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
+		rl.EndScissorMode()
 	}
 
 	// Video/still distinction (SNAP-13): filmstrip border on MP4s, plain
