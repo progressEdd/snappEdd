@@ -61,6 +61,10 @@ main :: proc() {
 	thumb_worker_start()
 	defer thumb_worker_stop()
 
+	// Preview worker (04-02): whole-clip scrub decode off the render thread.
+	preview_worker_start()
+	defer preview_worker_stop()
+
 	// Initial state: folder prompt, pre-filled with the last-used folder.
 	state.view = .FolderPrompt
 	state.tile_w = ui(f32(ZOOM_DEFAULT))
@@ -110,6 +114,10 @@ main :: proc() {
 		// 4b. drain finished thumb decodings (02-03): upload on the main
 		//     thread (GL context lives here) into the LRU cache.
 		thumb_worker_collect(&state)
+
+		// 4c. drain finished preview-strip decodings (04-02): cache insert +
+		//     session init on the main thread.
+		preview_worker_collect(&state)
 
 		// 5. rl.BeginDrawing / clear dark background / draw clay commands
 		//    (custom payloads — thumbnails, filmstrip borders, selection,
