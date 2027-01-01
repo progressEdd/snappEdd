@@ -147,6 +147,7 @@ main :: proc() {
 				break
 			}
 		}
+		if palette_open { draw_palette(&state) } // 04-11: overlay on top of everything
 		rl.EndDrawing()
 
 		// 6. consume open requests raised by clicks / Enter (MP4 only).

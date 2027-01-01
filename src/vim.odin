@@ -235,3 +235,48 @@ palette_run :: proc(c: ^AppState, cmd: string) {
 	case:
 	}
 }
+
+// --- palette: draw (raylib primitives, after draw_clay_commands) ------------
+
+draw_palette :: proc(c: ^AppState) {
+	sw := f32(rl.GetScreenWidth())
+	sh := f32(rl.GetScreenHeight())
+	// scrim
+	rl.DrawRectangleRec(rl.Rectangle{0, 0, sw, sh}, rl.Color{10, 10, 10, 210})
+	// box geometry
+	row_h := ui(30)
+	header_h := ui(44)
+	pad := ui(12)
+	n := len(palette_filtered)
+	box_h := header_h + f32(n)*row_h + pad*2
+	box_w := min(520.0, sw - ui(40))
+	bx := (sw - box_w)/2
+	by := (sh - box_h)/2
+	rl.DrawRectangleRec(rl.Rectangle{bx, by, box_w, box_h}, COLOR_BAR)
+	rl.DrawRectangleLinesEx(rl.Rectangle{bx, by, box_w, box_h}, 2, COLOR_ACCENT)
+	// header: ":" + query
+	header := fmt.aprintf(":%s", palette_query)
+	hc, _ := strings.clone_to_cstring(header)
+	defer mem.free(rawptr(hc))
+	sz := ui(16)
+	rl.DrawTextEx(app_font, hc, rl.Vector2{bx + pad, by + pad}, sz, 1, COLOR_TEXT)
+	// rows
+	for i := 0; i < n; i += 1 {
+		ry := by + header_h + f32(i)*row_h
+		sel := i == palette_sel
+		if sel {
+			rl.DrawRectangleRec(rl.Rectangle{bx + ui(4), ry, box_w - ui(8), row_h}, COLOR_ACCENT)
+		}
+		rc, _ := strings.clone_to_cstring(palette_cmds[palette_filtered[i]])
+		// (No inline if-expression in this Odin — precomputed local carrying
+		// the plan's exact values, same adaptation as 04-10.)
+		txt_col := COLOR_TEXT
+		if sel { txt_col = rl.Color{18, 18, 18, 255} }
+		rl.DrawTextEx(app_font, rc, rl.Vector2{bx + pad + ui(6), ry + (row_h - sz)/2}, sz, 1, txt_col)
+		mem.free(rawptr(rc))
+	}
+	// hint line
+	hint_c, _ := strings.clone_to_cstring("up/down select · enter run · esc close")
+	rl.DrawTextEx(app_font, hint_c, rl.Vector2{bx + pad, by + box_h - pad - ui(14)}, ui(12), 1, COLOR_TEXT_DIM)
+	mem.free(rawptr(hint_c))
+}
