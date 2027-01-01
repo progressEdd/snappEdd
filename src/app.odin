@@ -460,7 +460,18 @@ preview_for :: proc(c: ^PreviewCache, clip_path: string, width: i32 = 720) -> []
 				delete(old[i].rgb)
 			}
 			delete(old)
-			delete(c.entries[oldest])
+			// 04-01 (UIF-03): the old `delete(c.entries[oldest])` resolved to
+			// delete_slice on the map value — a DOUBLE FREE of the []Frame
+			// backing that delete(old) above just freed (04-RESEARCH Q1:
+			// free(): invalid pointer SIGABRT on the 9th distinct clip open).
+			// Odin maps have no single-key delete — rebuild without the key
+			// (thumb_pending_clear / evict_thumbs_beyond_cap pattern).
+			fresh := make(map[string][]Frame)
+			for k, v in c.entries {
+				if k != oldest { fresh[k] = v }
+			}
+			delete(c.entries)
+			c.entries = fresh
 		}
 		// Rebuild order without the front (cap is tiny; eviction is rare).
 		trimmed := make([dynamic]string, 0, PREVIEW_CACHE_CAP)
