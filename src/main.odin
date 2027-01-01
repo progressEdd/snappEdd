@@ -35,7 +35,12 @@ main :: proc() {
 	// cast form `rl.ConfigFlags(rl.ConfigFlag.WINDOW_RESIZABLE)` and the member
 	// form `rl.ConfigFlags.WINDOW_RESIZABLE` — only the bit_set literal
 	// `{ .WINDOW_RESIZABLE }` compiles, so that is the spelling kept here.
-	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE })
+	// 04-03 (UIF-01, decision 19): WINDOW_HIGHDPI makes GLFW report the
+	// display's content scale through GetWindowScaleDPI() — without it the
+	// window is scale-agnostic and detect_ui_scale lands at 1.0 on HiDPI
+	// displays. Same bit_set-literal spelling rule as WINDOW_RESIZABLE
+	// (cast and member forms do not compile in this Odin build).
+	rl.SetConfigFlags(rl.ConfigFlags{ .WINDOW_RESIZABLE, .WINDOW_HIGHDPI })
 
 	rl.InitWindow(1280, 800, "snappEdd")
 
