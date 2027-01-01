@@ -185,7 +185,7 @@ caption_h :: proc(c: ^AppState) -> f32 {
 grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, tile_h: f32, content_h: f32, viewport_h: f32) {
 	tile_h = c.tile_w / TILE_ASPECT
 	row_h = tile_h + caption_h(c)
-	viewport_w := f32(rl.GetScreenWidth()) - 2 * ui(f32(GRID_PAD))
+	viewport_w := f32(rl.GetScreenWidth()) - ui(f32(SIDEBAR_W)) - 2 * ui(f32(GRID_PAD))
 	viewport_h = f32(rl.GetScreenHeight()) - ui(f32(BREADCRUMB_H)) - ui(f32(BOTTOM_BAR_H))
 	if viewport_h < 1 { viewport_h = 1 }
 	cols = max(1, int((viewport_w + ui(f32(TILE_GAP))) / (c.tile_w + ui(f32(TILE_GAP)))))
@@ -363,192 +363,196 @@ build_gallery :: proc(c: ^AppState) {
 
 	// --- element tree ---
 	if clay.UI(clay.ID("gallery_root"))({
-		layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}, layoutDirection = .TopToBottom},
+		layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}, layoutDirection = .LeftToRight},
 		backgroundColor = clay_color(COLOR_BACKGROUND),
 	}) {
-		// breadcrumb_bar — the opened folder's path (Task 4 adds the
-		// "Pick folder…" button at its right edge).
-		if clay.UI(clay.ID("breadcrumb_bar"))({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BREADCRUMB_H)))},
-				padding = {left = u16(ui(10)), right = u16(ui(10))},
-				childAlignment = {x = .Left, y = .Center},
-				childGap = u16(ui(8)),
-			},
-			backgroundColor = clay_color(COLOR_BAR),
+		build_places_sidebar(c) // 04-12: persistent left Places sidebar (decision 22)
+		if clay.UI(clay.ID("gallery_main"))({
+			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}, layoutDirection = .TopToBottom},
 		}) {
-			clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18)), wrapMode = .None})
-			// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
-			// `if clay.UI(...)` form closes an element (the binding's deferred_none);
-			// a bare statement leaves it open and the next element nests inside it —
-			// every childless element here uses the empty if-body form for that reason
-			// (scratch/clayprobe proves it).
-			if clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
-			// "Home" left of "Pick folder…" (04-12, decision 22): the file-explorer
-			// back path — hit-tested by id in the pointer pass, like the other buttons.
-			if clay.UI(clay.ID("home_btn"))({
+			// "Pick folder…" button at its right edge).
+			if clay.UI(clay.ID("breadcrumb_bar"))({
 				layout = {
-					sizing = {clay.SizingFit(), clay.SizingFit()},
-					padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+					sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BREADCRUMB_H)))},
+					padding = {left = u16(ui(10)), right = u16(ui(10))},
+					childAlignment = {x = .Left, y = .Center},
+					childGap = u16(ui(8)),
 				},
-				backgroundColor = clay_color(COLOR_TILE_BG),
+				backgroundColor = clay_color(COLOR_BAR),
 			}) {
-				clay.TextStatic("Home", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
-			}
-			// "Pick folder…" at the right edge re-opens the folder prompt
-			// (hit-tested by id in the pointer pass — a plain Clay rect).
-			if clay.UI(clay.ID("pick_folder_btn"))({
-				layout = {
-					sizing = {clay.SizingFit(), clay.SizingFit()},
-					padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
-				},
-				backgroundColor = clay_color(COLOR_TILE_BG),
-			}) {
-				clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
-			}
-		}
-
-		// grid_scroll — vertical scroll container. The scroll offset is app-owned
-		// (grid_scroll_y) and rides in through clip.childOffset; wheel + drag-scroll
-		// are handled in the pointer pass (one code path for mouse and touch).
-		if clay.UI(clay.ID("grid_scroll"))({
-			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
-			clip = {horizontal = false, vertical = true, childOffset = {0, -c.grid_scroll_y}},
-		}) {
-			if clay.UI(clay.ID("thumb_grid"))({
-				layout = {
-					sizing = {clay.SizingFit(), clay.SizingFit()},
-					layoutDirection = .TopToBottom,
-					padding = {left = u16(ui(f32(GRID_PAD))), right = u16(ui(f32(GRID_PAD))), top = u16(ui(f32(GRID_PAD)))},
-				},
-			}) {
-				// Hidden rows + date headers above the window — fixed-height
-				// spacer keeps scroll geometry exact (03-07: the spacer spans
-				// hidden rows AND the header blocks interleaved with them).
-				hdr_h := ui(f32(DATE_HEADER_H))
-				if first_row > 0 {
-					spacer_top := grid_row_top(c, first_row) - ui(f32(GRID_PAD))
-					if clay.UI(clay.ID("grid_spacer_top"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_top)}},
-					}) {}
+				clay.TextDynamic(c.folder, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18)), wrapMode = .None})
+				// Spacer pushes "Pick folder…" to the right edge. NOTE: only the
+				// `if clay.UI(...)` form closes an element (the binding's deferred_none);
+				// a bare statement leaves it open and the next element nests inside it —
+				// every childless element here uses the empty if-body form for that reason
+				// (scratch/clayprobe proves it).
+				if clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+				// "Home" left of "Pick folder…" (04-12, decision 22): the file-explorer
+				// back path — hit-tested by id in the pointer pass, like the other buttons.
+				if clay.UI(clay.ID("home_btn"))({
+					layout = {
+						sizing = {clay.SizingFit(), clay.SizingFit()},
+						padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+					},
+					backgroundColor = clay_color(COLOR_TILE_BG),
+				}) {
+					clay.TextStatic("Home", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
 				}
-				headers_emitted := 0
-				for r := first_row; r <= last_row; r += 1 {
-					in_row := min(cols, n - r*cols)
-					// date_header — group label above the first row of each date
-					// group (03-07). Entries are sorted date-then-name, so a date
-					// change marks a new group; the label is that group's date.
-					if row_has_date_header(c, cols, r) {
-						headers_emitted += 1
-						if clay.UI(clay.ID("date_header", u32(r)))({
-							layout = {
-								sizing = {clay.SizingFixed(f32(rl.GetScreenWidth()) - 2*ui(f32(GRID_PAD))), clay.SizingFixed(hdr_h)},
-								padding = {left = u16(ui(10))},
-								childAlignment = {x = .Left, y = .Center},
-							},
-							backgroundColor = clay_color(COLOR_BAR),
-						}) {
-							clay.TextDynamic(c.entries[r*cols].date, {
-								textColor = clay_color(COLOR_TEXT),
-								fontSize = u16(ui(17)),
-								wrapMode = .None,
-							})
-						}
+				// "Pick folder…" at the right edge re-opens the folder prompt
+				// (hit-tested by id in the pointer pass — a plain Clay rect).
+				if clay.UI(clay.ID("pick_folder_btn"))({
+					layout = {
+						sizing = {clay.SizingFit(), clay.SizingFit()},
+						padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+					},
+					backgroundColor = clay_color(COLOR_TILE_BG),
+				}) {
+					clay.TextStatic("Pick folder…", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
+				}
+			}
+
+			// grid_scroll — vertical scroll container. The scroll offset is app-owned
+			// (grid_scroll_y) and rides in through clip.childOffset; wheel + drag-scroll
+			// are handled in the pointer pass (one code path for mouse and touch).
+			if clay.UI(clay.ID("grid_scroll"))({
+				layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
+				clip = {horizontal = false, vertical = true, childOffset = {0, -c.grid_scroll_y}},
+			}) {
+				if clay.UI(clay.ID("thumb_grid"))({
+					layout = {
+						sizing = {clay.SizingFit(), clay.SizingFit()},
+						layoutDirection = .TopToBottom,
+						padding = {left = u16(ui(f32(GRID_PAD))), right = u16(ui(f32(GRID_PAD))), top = u16(ui(f32(GRID_PAD)))},
+					},
+				}) {
+					// Hidden rows + date headers above the window — fixed-height
+					// spacer keeps scroll geometry exact (03-07: the spacer spans
+					// hidden rows AND the header blocks interleaved with them).
+					hdr_h := ui(f32(DATE_HEADER_H))
+					if first_row > 0 {
+						spacer_top := grid_row_top(c, first_row) - ui(f32(GRID_PAD))
+						if clay.UI(clay.ID("grid_spacer_top"))({
+							layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_top)}},
+						}) {}
 					}
-					if clay.UI(clay.ID("grid_row", u32(r)))({
-						layout = {
-							sizing = {clay.SizingFit(), clay.SizingFit()},
-							layoutDirection = .LeftToRight,
-							childGap = u16(ui(f32(TILE_GAP))),
-						},
-					}) {
-						for k := 0; k < in_row; k += 1 {
-							idx := r*cols + k
-							payload_ptr := rawptr(&tile_payloads[(r - first_row)*cols + k])
-							if clay.UI(clay.ID_LOCAL("thumb_tile", u32(idx)))({
+					headers_emitted := 0
+					for r := first_row; r <= last_row; r += 1 {
+						in_row := min(cols, n - r*cols)
+						// date_header — group label above the first row of each date
+						// group (03-07). Entries are sorted date-then-name, so a date
+						// change marks a new group; the label is that group's date.
+						if row_has_date_header(c, cols, r) {
+							headers_emitted += 1
+							if clay.UI(clay.ID("date_header", u32(r)))({
 								layout = {
-									sizing = {clay.SizingFixed(c.tile_w), clay.SizingFit()},
-									layoutDirection = .TopToBottom,
-									childGap = u16(ui(2)),
-									padding = {bottom = u16(ui(4))},
+									sizing = {clay.SizingFixed(f32(rl.GetScreenWidth()) - ui(f32(SIDEBAR_W)) - 2*ui(f32(GRID_PAD))), clay.SizingFixed(hdr_h)}, // 04-12: sidebar-subtracted viewport (matches grid_metrics)
+									padding = {left = u16(ui(10))},
+									childAlignment = {x = .Left, y = .Center},
 								},
-								backgroundColor = clay_color(COLOR_TILE_BG),
+								backgroundColor = clay_color(COLOR_BAR),
 							}) {
-								// tile_image — aspect-locked box; the overlay pass draws the thumbnail
-								// + borders here. Empty if-body closes the element so tile_caption lands
-								// below it (a bare statement would nest the caption inside the image box).
-								if clay.UI(clay.ID_LOCAL("tile_image"))({
-									layout = {sizing = {clay.SizingPercent(1.0), clay.SizingFixed(tile_h)}},
-									custom = {customData = payload_ptr},
-								}) {}
-								// tile_caption — filename under the tile.
-								if clay.UI(clay.ID_LOCAL("tile_caption"))({
-									layout = {sizing = {clay.SizingFit(), clay.SizingFit()}},
+								clay.TextDynamic(c.entries[r*cols].date, {
+									textColor = clay_color(COLOR_TEXT),
+									fontSize = u16(ui(17)),
+									wrapMode = .None,
+								})
+							}
+						}
+						if clay.UI(clay.ID("grid_row", u32(r)))({
+							layout = {
+								sizing = {clay.SizingFit(), clay.SizingFit()},
+								layoutDirection = .LeftToRight,
+								childGap = u16(ui(f32(TILE_GAP))),
+							},
+						}) {
+							for k := 0; k < in_row; k += 1 {
+								idx := r*cols + k
+								payload_ptr := rawptr(&tile_payloads[(r - first_row)*cols + k])
+								if clay.UI(clay.ID_LOCAL("thumb_tile", u32(idx)))({
+									layout = {
+										sizing = {clay.SizingFixed(c.tile_w), clay.SizingFit()},
+										layoutDirection = .TopToBottom,
+										childGap = u16(ui(2)),
+										padding = {bottom = u16(ui(4))},
+									},
+									backgroundColor = clay_color(COLOR_TILE_BG),
 								}) {
-									clay.TextDynamic(c.entries[idx].name, {
-										textColor = clay_color(COLOR_TEXT_DIM),
-										fontSize = u16(ui(f32(CAPTION_FONT)) * caption_scale(c)),
-										lineHeight = u16(ui(24) * caption_scale(c)),
-										wrapMode = .None,
-										textAlignment = .Center,
-									})
+									// tile_image — aspect-locked box; the overlay pass draws the thumbnail
+									// + borders here. Empty if-body closes the element so tile_caption lands
+									// below it (a bare statement would nest the caption inside the image box).
+									if clay.UI(clay.ID_LOCAL("tile_image"))({
+										layout = {sizing = {clay.SizingPercent(1.0), clay.SizingFixed(tile_h)}},
+										custom = {customData = payload_ptr},
+									}) {}
+									// tile_caption — filename under the tile.
+									if clay.UI(clay.ID_LOCAL("tile_caption"))({
+										layout = {sizing = {clay.SizingFit(), clay.SizingFit()}},
+									}) {
+										clay.TextDynamic(c.entries[idx].name, {
+											textColor = clay_color(COLOR_TEXT_DIM),
+											fontSize = u16(ui(f32(CAPTION_FONT)) * caption_scale(c)),
+											lineHeight = u16(ui(24) * caption_scale(c)),
+											wrapMode = .None,
+											textAlignment = .Center,
+										})
+									}
 								}
 							}
 						}
 					}
-				}
-				// Hidden rows + date headers below the window: everything the
-				// content height says exists but the emitted elements don't
-				// cover (03-07 — headers included).
-				spacer_bottom := content_h - ui(f32(GRID_PAD))
-				if first_row > 0 { spacer_bottom -= grid_row_top(c, first_row) - ui(f32(GRID_PAD)) }
-				spacer_bottom -= f32(headers_emitted)*hdr_h + f32(last_row - first_row + 1)*row_h
-				if spacer_bottom > 0 {
-					if clay.UI(clay.ID("grid_spacer_bottom"))({
-						layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_bottom)}},
-					}) {}
+					// Hidden rows + date headers below the window: everything the
+					// content height says exists but the emitted elements don't
+					// cover (03-07 — headers included).
+					spacer_bottom := content_h - ui(f32(GRID_PAD))
+					if first_row > 0 { spacer_bottom -= grid_row_top(c, first_row) - ui(f32(GRID_PAD)) }
+					spacer_bottom -= f32(headers_emitted)*hdr_h + f32(last_row - first_row + 1)*row_h
+					if spacer_bottom > 0 {
+						if clay.UI(clay.ID("grid_spacer_bottom"))({
+							layout = {sizing = {clay.SizingFit(), clay.SizingFixed(spacer_bottom)}},
+						}) {}
+					}
 				}
 			}
-		}
 
-		// bottom_bar — status left, zoom slider right.
-		if clay.UI(clay.ID("bottom_bar"))({
-			layout = {
-				sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BOTTOM_BAR_H)))},
-				padding = {left = u16(ui(10)), right = u16(ui(10))},
-				childAlignment = {x = .Left, y = .Center},
-				childGap = u16(ui(10)),
-			},
-			backgroundColor = clay_color(COLOR_BAR),
-		}) {
-			if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
-				clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18))})
-			}
-			if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
-			// Pill colors (04-10): dark text on the accent hover fill keeps
-			// contrast; idle is light text on COLOR_TILE_BG. Odin has no inline
-			// if-expression — the established precompute pattern (ui_scrub's
-			// `col`) carries the plan's values.
-			pill_bg := COLOR_TILE_BG
-			pill_fg := COLOR_TEXT
-			if zoom_pill_hover {
-				pill_bg = COLOR_ACCENT
-				pill_fg = rl.Color{18, 18, 18, 255}
-			}
-			if clay.UI(clay.ID("zoom_pill"))({
-				layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(4)), right = u16(ui(4)), top = u16(ui(4)), bottom = u16(ui(4))}},
-				backgroundColor = clay_color(pill_bg),
+			// bottom_bar — status left, zoom slider right.
+			if clay.UI(clay.ID("bottom_bar"))({
+				layout = {
+					sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(BOTTOM_BAR_H)))},
+					padding = {left = u16(ui(10)), right = u16(ui(10))},
+					childAlignment = {x = .Left, y = .Center},
+					childGap = u16(ui(10)),
+				},
+				backgroundColor = clay_color(COLOR_BAR),
 			}) {
-				clay.TextDynamic(zoom_pill_text, {
-					textColor = clay_color(pill_fg),
-					fontSize  = u16(ui(14)),
-					wrapMode  = .None,
-				})
+				if clay.UI(clay.ID("status_bar"))({layout = {sizing = {clay.SizingFit(), clay.SizingFit()}}}) {
+					clay.TextDynamic(status_text, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(18))})
+				}
+				if clay.UI(clay.ID("bottom_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+				// Pill colors (04-10): dark text on the accent hover fill keeps
+				// contrast; idle is light text on COLOR_TILE_BG. Odin has no inline
+				// if-expression — the established precompute pattern (ui_scrub's
+				// `col`) carries the plan's values.
+				pill_bg := COLOR_TILE_BG
+				pill_fg := COLOR_TEXT
+				if zoom_pill_hover {
+					pill_bg = COLOR_ACCENT
+					pill_fg = rl.Color{18, 18, 18, 255}
+				}
+				if clay.UI(clay.ID("zoom_pill"))({
+					layout = {sizing = {clay.SizingFit(), clay.SizingFit()}, padding = {left = u16(ui(4)), right = u16(ui(4)), top = u16(ui(4)), bottom = u16(ui(4))}},
+					backgroundColor = clay_color(pill_bg),
+				}) {
+					clay.TextDynamic(zoom_pill_text, {
+						textColor = clay_color(pill_fg),
+						fontSize  = u16(ui(14)),
+						wrapMode  = .None,
+					})
+				}
+				if clay.UI(clay.ID("zoom_slider"))({
+					layout = {sizing = {clay.SizingFixed(ui(f32(SLIDER_W))), clay.SizingFixed(ui(f32(SLIDER_H)))}},
+					custom = {customData = rawptr(&slider_payload)},
+				}) {}
 			}
-			if clay.UI(clay.ID("zoom_slider"))({
-				layout = {sizing = {clay.SizingFixed(ui(f32(SLIDER_W))), clay.SizingFixed(ui(f32(SLIDER_H)))}},
-				custom = {customData = rawptr(&slider_payload)},
-			}) {}
 		}
 	}
 }
@@ -584,6 +588,14 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 			if cmd.id == clay.ID("home_btn").id && point_in_box(mouse, box) {
 				c.view = .Home // 04-12: file-explorer back path
 			}
+			// Places sidebar rows (04-12: the sidebar is persistent — home AND
+			// gallery; this block is view-agnostic, so place_N lands here).
+			ps := places()
+			for pi := 0; pi < len(ps); pi += 1 {
+				if cmd.id == clay.ID(fmt.aprintf("place_%d", pi)).id && point_in_box(mouse, box) {
+					open_folder(c, ps[pi].path)
+				}
+			}
 			if cmd.id == clay.ID("zoom_pill").id && point_in_box(mouse, box) {
 				c.tile_w = ui(f32(ZOOM_DEFAULT)) // UIF-13: click resets to default
 				c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y) // zoom-out can shrink content
@@ -610,7 +622,7 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 	// drag arrives as a mouse drag through raylib/GLFW: one code path for both
 	// input types. A drag past the 8 px click threshold below suppresses the
 	// tile click, so dragging and clicking coexist.
-	in_grid := mouse.y >= ui(f32(BREADCRUMB_H)) && mouse.y < f32(rl.GetScreenHeight()) - ui(f32(BOTTOM_BAR_H))
+	in_grid := mouse.x >= ui(f32(SIDEBAR_W)) && mouse.y >= ui(f32(BREADCRUMB_H)) && mouse.y < f32(rl.GetScreenHeight()) - ui(f32(BOTTOM_BAR_H))
 	if in_grid {
 		// Ctrl+wheel: cursor-anchored zoom (04-07, decision 25) — same modifier
 		// vocabulary as the scrub view's zoom (Ctrl+Plus/Minus) and Krita's
