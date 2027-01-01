@@ -130,6 +130,9 @@ ensure_scrub_clip :: proc(c: ^AppState) {
 	scrub.badges = nil
 	scrub.tilts = nil
 	delete(strip_tilt_labels) // no stale labels from the previous clip
+	strip_tilt_labels = {} // zero the header — the decode-failure path returns
+	                      // before the rebuild below; a stale header here is a
+	                      // double-free hazard on the NEXT clip change (04-01)
 	scrub.current_unique = 0
 	scrub.strip_scroll_x = 0
 	// VFX-06 (03-06 Task 1): a fresh clip starts at fit — zoom, pan, and the
