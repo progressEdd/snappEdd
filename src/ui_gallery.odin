@@ -384,6 +384,17 @@ build_gallery :: proc(c: ^AppState) {
 			// every childless element here uses the empty if-body form for that reason
 			// (scratch/clayprobe proves it).
 			if clay.UI(clay.ID("breadcrumb_spacer"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}}}) {}
+			// "Home" left of "Pick folder…" (04-12, decision 22): the file-explorer
+			// back path — hit-tested by id in the pointer pass, like the other buttons.
+			if clay.UI(clay.ID("home_btn"))({
+				layout = {
+					sizing = {clay.SizingFit(), clay.SizingFit()},
+					padding = {left = u16(ui(8)), right = u16(ui(8)), top = u16(ui(3)), bottom = u16(ui(3))},
+				},
+				backgroundColor = clay_color(COLOR_TILE_BG),
+			}) {
+				clay.TextStatic("Home", {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(17))})
+			}
 			// "Pick folder…" at the right edge re-opens the folder prompt
 			// (hit-tested by id in the pointer pass — a plain Clay rect).
 			if clay.UI(clay.ID("pick_folder_btn"))({
@@ -569,6 +580,9 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 			}
 			if cmd.id == clay.ID("pick_folder_btn").id && point_in_box(mouse, box) {
 				pick_folder_action(c)
+			}
+			if cmd.id == clay.ID("home_btn").id && point_in_box(mouse, box) {
+				c.view = .Home // 04-12: file-explorer back path
 			}
 			if cmd.id == clay.ID("zoom_pill").id && point_in_box(mouse, box) {
 				c.tile_w = ui(f32(ZOOM_DEFAULT)) // UIF-13: click resets to default
@@ -921,6 +935,8 @@ gallery_key_action :: proc(c: ^AppState, key: rl.KeyboardKey) {
 		}
 	case .ENTER:
 		enter_open_selected(c)
+	case .ESCAPE:
+		c.view = .Home // 04-12: gallery → home (scrub's Esc→gallery cascade untouched)
 	case .MINUS:
 		zoom_step(c, -1)
 	case .EQUAL:

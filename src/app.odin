@@ -142,13 +142,15 @@ update_clay_pointer :: proc(position: rl.Vector2, pointer_down: bool) {
 // ui_gallery.odin.
 clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 	clay.BeginLayout()
-	#partial switch c.view { // 04-12: .Home case lands with Task 2 (build_home)
+	switch c.view {
 	case .Gallery:
 		build_gallery(c)
 	case .FolderPrompt:
 		build_folder_prompt(c)
 	case .Scrub:
 		build_scrub(c)
+	case .Home:
+		build_home(c)
 	}
 	commands := clay.EndLayout(rl.GetFrameTime())
 	// Scrub pointer pass (01-05 Task 2): strip taps / drag-scroll / Save /
@@ -157,6 +159,9 @@ clay_begin_frame :: proc(c: ^AppState) -> clay.ClayArray(clay.RenderCommand) {
 	// scrub view dispatches from here instead of adding a second call site.
 	if c.view == .Scrub {
 		scrub_pointer_pass(c, commands)
+	}
+	if c.view == .Home {
+		home_pointer_pass(c, commands)
 	}
 	return commands
 }
@@ -292,13 +297,15 @@ handle_input :: proc(c: ^AppState) {
 		palette_input(c) // 04-11: palette owns all input while open
 		return
 	}
-	#partial switch c.view { // 04-12: .Home case lands with Task 2 (handle_home_input)
+	switch c.view {
 	case .FolderPrompt:
 		handle_prompt_input(c) // vim is inert while typing a path
 	case .Gallery:
 		handle_gallery_input(c)
 	case .Scrub:
 		handle_scrub_input(c)
+	case .Home:
+		handle_home_input(c)
 	}
 }
 

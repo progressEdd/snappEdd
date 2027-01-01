@@ -70,8 +70,9 @@ main :: proc() {
 	preview_worker_start()
 	defer preview_worker_stop()
 
-	// Initial state: folder prompt, pre-filled with the last-used folder.
-	state.view = .FolderPrompt
+	// Initial state: home page (04-12, UIF-16 — decision 22), prompt_path still
+	// prefilled with the last-used folder for the typed-path picker.
+	state.view = .Home
 	state.tile_w = ui(f32(ZOOM_DEFAULT))
 	state.selected_index = -1
 	if last := load_prefs_last_folder(); last != "" {
