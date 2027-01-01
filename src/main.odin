@@ -112,6 +112,10 @@ main :: proc() {
 		// 3. clay layout for the current view
 		commands := clay_begin_frame(&state)
 
+		// 3b. overlay scrollbars (04-13): hover/drag/geometry solved BEFORE the
+		// pointer passes so their guards read fresh drag state on the press frame.
+		update_overlay_scrollbars(&state)
+
 		// 4. pointer pass: hover / click / slider drag / wheel + drag scroll
 		//    (needs this frame's render commands; mutates state the draw pass
 		//    consumes). Scroll is app-owned — no Clay_UpdateScrollContainers:
@@ -132,6 +136,7 @@ main :: proc() {
 		rl.BeginDrawing()
 		rl.ClearBackground(COLOR_BACKGROUND)
 		draw_clay_commands(&state, commands)
+		draw_overlay_scrollbars() // 04-13: overlay floats above content, below the shot
 		if shot_c != nil {
 			frame += 1
 			if frame >= 3 {

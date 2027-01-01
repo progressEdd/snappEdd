@@ -22,8 +22,15 @@ HOME_HEADER_H :: 34
 HOME_ROW_H :: 30
 
 home_scroll_y: f32 = 0
+sidebar_scroll_y: f32 = 0 // 04-13: app-owned Places sidebar scroll (decision 23 scrollbar surface)
 home_sel: int = -1      // index into [recent folders…, recent files…]
 home_row_count: int = 0 // flattened row count (folders + files), set by build_home
+
+clamp_sidebar_scroll :: proc(y: f32) -> f32 {
+	content_h := ui(24) + f32(len(places()))*ui(f32(HOME_ROW_H)) + ui(16)
+	viewport_h := f32(rl.GetScreenHeight())
+	return min(max(y, 0), max(0, content_h - viewport_h))
+}
 
 // Row lists are loaded ONCE per frame by build_home into these file-scope
 // slices; every geometry/scroll proc below reads them (never re-reads the
@@ -60,18 +67,28 @@ build_places_sidebar :: proc(c: ^AppState) {
 		backgroundColor = clay_color(COLOR_BAR),
 	}) {
 		clay.TextStatic("Places", {textColor = clay_color(COLOR_TEXT_DIM), fontSize = u16(ui(13)), wrapMode = .None})
-		ps := places()
-		for i := 0; i < len(ps); i += 1 {
-			id := fmt.aprintf("place_%d", i)
-			if clay.UI(clay.ID(id))({
-				layout = {
-					sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(HOME_ROW_H)))},
-					padding = {left = u16(ui(8))},
-					childAlignment = {x = .Left, y = .Center},
-				},
-				backgroundColor = clay_color(rl.Color{0, 0, 0, 0}), // transparent rows — the sidebar is a flat list; hover/overlay styling is 04-13's surface
-			}) {
-				clay.TextDynamic(ps[i].name, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(14)), wrapMode = .None})
+		// 04-13: the rows move into a clip container with app-owned
+		// sidebar_scroll_y (same pattern as grid_scroll_y / home_scroll_y); the
+		// "Places" header stays outside the clip.
+		if clay.UI(clay.ID_LOCAL("sidebar_scroll"))({
+			layout = {sizing = {clay.SizingGrow(), clay.SizingGrow()}},
+			clip = {horizontal = false, vertical = true, childOffset = {0, -sidebar_scroll_y}},
+		}) {
+			if clay.UI(clay.ID_LOCAL("sidebar_content"))({layout = {sizing = {clay.SizingGrow(), clay.SizingFit()}, layoutDirection = .TopToBottom, childGap = u16(ui(2))}}) {
+				ps := places()
+				for i := 0; i < len(ps); i += 1 {
+					id := fmt.aprintf("place_%d", i)
+					if clay.UI(clay.ID(id))({
+						layout = {
+							sizing = {clay.SizingGrow(), clay.SizingFixed(ui(f32(HOME_ROW_H)))},
+							padding = {left = u16(ui(8))},
+							childAlignment = {x = .Left, y = .Center},
+						},
+						backgroundColor = clay_color(rl.Color{0, 0, 0, 0}), // transparent rows — the sidebar is a flat list; hover/overlay styling is 04-13's surface
+					}) {
+						clay.TextDynamic(ps[i].name, {textColor = clay_color(COLOR_TEXT), fontSize = u16(ui(14)), wrapMode = .None})
+					}
+				}
 			}
 		}
 	}
@@ -85,6 +102,7 @@ build_home :: proc(c: ^AppState) {
 	home_files = load_recents("recents_files")
 	home_row_count = len(home_folders) + len(home_files)
 	home_scroll_y = clamp_home_scroll(home_scroll_y)
+	sidebar_scroll_y = clamp_sidebar_scroll(sidebar_scroll_y) // 04-13: clamp once per frame
 	if home_sel >= home_row_count { home_sel = home_row_count - 1 }
 
 	if clay.UI(clay.ID("home_root"))({
@@ -182,6 +200,7 @@ home_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderComm
 	if rl.IsMouseButtonReleased(.LEFT) {
 		mouse := rl.GetMousePosition()
 		for i := i32(0); i < commands.length; i += 1 {
+			if in_sb_zone(home_sb_panel(), mouse) { continue } // 04-13: a press that starts on the bar never hit-tests rows
 			cmd := commands.internalArray[i]
 			box := rl.Rectangle{cmd.boundingBox.x, cmd.boundingBox.y, cmd.boundingBox.width, cmd.boundingBox.height}
 			if !point_in_box(mouse, box) { continue }
@@ -208,6 +227,9 @@ home_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderComm
 		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
 			home_scroll_y = clamp_home_scroll(home_scroll_y - f32(wheel) * 3 * ui(f32(HOME_ROW_H)))
 		}
+	} else if wheel := rl.GetMouseWheelMove(); wheel != 0 {
+		// 04-13: wheel-over-sidebar scrolls the Places list (mirrored branch).
+		sidebar_scroll_y = clamp_sidebar_scroll(sidebar_scroll_y - f32(wheel) * 3 * ui(f32(HOME_ROW_H)))
 	}
 	// Hover syncs selection (same rule as the grid: never under a held button).
 	if !rl.IsMouseButtonDown(.LEFT) {

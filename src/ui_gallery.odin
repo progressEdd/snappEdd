@@ -637,10 +637,16 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 			}
 		}
 		if button_down {
-			if d := rl.GetMouseDelta(); d.y != 0 {
-				scroll_by(c, -d.y)
+			// 04-13: while a scrollbar drag is active the grid does not drag-scroll.
+			if !grid_sb.dragging {
+				if d := rl.GetMouseDelta(); d.y != 0 {
+					scroll_by(c, -d.y)
+				}
 			}
 		}
+	} else if wheel := rl.GetMouseWheelMove(); wheel != 0 && mouse.x < ui(f32(SIDEBAR_W)) {
+		// 04-13: wheel over the Places sidebar scrolls it (app-owned sidebar_scroll_y).
+		sidebar_scroll_y = clamp_sidebar_scroll(sidebar_scroll_y - wheel * 3 * ui(f32(HOME_ROW_H)))
 	}
 
 	hovered := -1
@@ -686,9 +692,13 @@ gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderC
 
 	if rl.IsMouseButtonPressed(.LEFT) {
 		press_index = -1
-		if hovered >= 0 {
-			press_index = hovered
-			press_pos = mouse
+		// 04-13: a press that starts on the overlay scrollbar's zone never
+		// becomes a tile click.
+		if !in_sb_zone(grid_sb_panel(c), mouse) {
+			if hovered >= 0 {
+				press_index = hovered
+				press_pos = mouse
+			}
 		}
 	}
 	if rl.IsMouseButtonReleased(.LEFT) {
