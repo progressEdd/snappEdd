@@ -135,13 +135,34 @@ clay_color :: proc(col: rl.Color) -> clay.Color {
 // Grid geometry + scrolling
 // ---------------------------------------------------------------------------
 
+// caption_scale (04-07, decision 25): caption font multiplier, 1.0 at the
+// default zoom, 2.0 (the cap) once tiles reach 2× the default width. Drives
+// BOTH the caption font size and the caption block height so row_h never
+// drifts from Clay's laid-out caption block.
+caption_scale :: proc(c: ^AppState) -> f32 {
+	return min(max(c.tile_w / ui(f32(ZOOM_DEFAULT)), 1.0), 2.0)
+}
+
+// caption_h — the laid-out caption block height at the current scale.
+// CAPTION_H (32 = lineHeight 24 + childGap 2 + pad 4 + slack 2) equals the
+// laid-out block at scale 1. Only the lineHeight component scales with the
+// font: the tile's childGap/padding are fixed ui() constants in build_gallery
+// and do NOT scale — so the block is 24×s + 8, i.e. CAPTION_H plus the
+// scaled lineHeight's delta over the base. (04-07 measurement: the naive
+// CAPTION_H×s form overshoots Clay's laid-out block by 10 px/row at the 2×
+// cap — 8 px/row of NEW drift against the baseline 2 px slack — the exact
+// row_h desync the CAPTION_H comment warns of.)
+caption_h :: proc(c: ^AppState) -> f32 {
+	return ui(f32(CAPTION_H)) + (caption_scale(c) - 1.0) * ui(f32(24))
+}
+
 // grid_metrics resolves the whole grid layout from the current zoom + window
 // size: columns, total rows, row height, tile height, content height, and
 // the scroll viewport's size. Content height includes the date-header
 // spacers (03-07): one DATE_HEADER_H block above every date group.
 grid_metrics :: proc(c: ^AppState) -> (cols: int, total_rows: int, row_h: f32, tile_h: f32, content_h: f32, viewport_h: f32) {
 	tile_h = c.tile_w / TILE_ASPECT
-	row_h = tile_h + ui(f32(CAPTION_H))
+	row_h = tile_h + caption_h(c)
 	viewport_w := f32(rl.GetScreenWidth()) - 2 * ui(f32(GRID_PAD))
 	viewport_h = f32(rl.GetScreenHeight()) - ui(f32(BREADCRUMB_H)) - ui(f32(BOTTOM_BAR_H))
 	if viewport_h < 1 { viewport_h = 1 }
@@ -432,8 +453,8 @@ build_gallery :: proc(c: ^AppState) {
 								}) {
 									clay.TextDynamic(c.entries[idx].name, {
 										textColor = clay_color(COLOR_TEXT_DIM),
-										fontSize = u16(ui(f32(CAPTION_FONT))),
-										lineHeight = u16(ui(24)),
+										fontSize = u16(ui(f32(CAPTION_FONT)) * caption_scale(c)),
+										lineHeight = u16(ui(24) * caption_scale(c)),
 										wrapMode = .None,
 										textAlignment = .Center,
 									})
