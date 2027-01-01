@@ -60,7 +60,15 @@ DATE_HEADER_H :: 30     // date header row height (ui-scaled at emit, like STATU
 
 // scaled zoom range seam — every clamp/step/slider mapping reads these
 zoom_min :: proc() -> f32 { return ui(f32(ZOOM_MIN)) }
-zoom_max :: proc() -> f32 { return ui(f32(ZOOM_MAX)) }
+// zoom_max — the deepest tile width: one tile fills the grid's content width
+// (single column — 04-07, decision 25). Window-resize-aware: consumers call
+// it live (slider_width, zoom_step, gallery_zoom_at all read it per event).
+// NOTE (accepted tradeoff): thumbs decode at thumb_decode_w() ≈ 384 px, so
+// deep zoom GPU-upscales — soft, but the structure (one huge tile) is what
+// decision 25 asks for; adaptive decode width is a deferred follow-up.
+zoom_max :: proc() -> f32 {
+	return f32(rl.GetScreenWidth()) - 2 * ui(f32(GRID_PAD))
+}
 
 // ---------------------------------------------------------------------------
 // Render-command payloads (Clay custom elements → raylib overlay pass)
