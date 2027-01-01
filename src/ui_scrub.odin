@@ -827,6 +827,38 @@ scrub_set_current :: proc(slot: int) {
 	scroll_current_into_view()
 }
 
+// scrub_jump_level (04-04, UIF-05, decision 20): jump to the previous (dir < 0)
+// / next (dir > 0) LEVEL frame relative to current_unique. Badged frames are
+// the level_badges contract (|tilt| ≤ LEVEL_BADGE_TILT_DEG, ≤ 3 per clip) —
+// every badged frame is a unique by construction (level_badges iterates the
+// uniq slice, src/frames.odin:249), so slot comparison is direct. No wrap:
+// at the ends the key is a no-op. Always active — decision 20 explicitly does
+// NOT gate this behind vim mode.
+scrub_jump_level :: proc(dir: int) {
+	if len(scrub.uniques) == 0 { return }
+	slots: [dynamic]int
+	for slot := 0; slot < len(scrub.uniques); slot += 1 {
+		if scrub.badges != nil && scrub.uniques[slot] in scrub.badges {
+			append(&slots, slot)
+		}
+	}
+	defer delete(slots)
+	if len(slots) == 0 { return }
+	if dir < 0 {
+		// Last badged slot strictly before current.
+		target := -1
+		for s in slots {
+			if s < scrub.current_unique { target = s }
+		}
+		if target >= 0 { scrub_set_current(target) }
+	} else {
+		// First badged slot strictly after current.
+		for s in slots {
+			if s > scrub.current_unique { scrub_set_current(s); break }
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Draw pass — scrub custom commands (preview letterbox, output field, strip
 // thumbs + selection). Dispatched from app.odin by payload magic.

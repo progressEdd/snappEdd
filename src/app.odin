@@ -342,6 +342,9 @@ handle_scrub_input :: proc(c: ^AppState) {
 	if rl.IsKeyPressed(.K) { scrub_set_current(scrub.current_unique + 1) } // next frame
 	if rl.IsKeyPressed(.H) { scrub_jump_clip(c, -1) } // prev MP4 in folder
 	if rl.IsKeyPressed(.L) { scrub_jump_clip(c, +1) } // next MP4 in folder
+	// --- level-frame jumps (04-04, UIF-05, decision 20): always active ---
+	if rl.IsKeyPressed(.U) { scrub_jump_level(-1) } // previous level frame
+	if rl.IsKeyPressed(.I) { scrub_jump_level(+1) } // next level frame
 	// --- zoom key map (VFX-06, 03-06 Task 1): Ctrl+Plus / Ctrl+Minus ---
 	// Plus covers '=' (the US-layout '+' is Shift+'=') and the keypad '+';
 	// Minus covers '-' and the keypad '-'. Same clamps as every other zoom
