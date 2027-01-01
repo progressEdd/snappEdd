@@ -258,6 +258,12 @@ AppState :: struct {
 	frame_count:      int,                      // incremented once per frame in main (03-03 Task 2)
 }
 
+// thumbs_dirty — set by set_transform (04-06): every cached gallery thumb
+// may hold pre-transform pixels; the gallery's next build_gallery clears the
+// thumb cache wholesale (a transform is a rare, user-driven event — a full
+// clear beats tracking which path changed).
+thumbs_dirty: bool = false
+
 // thumb_for returns the cached thumbnail texture for entry e — CACHE-ONLY
 // (02-03): decode now happens exclusively in the thumb worker
 // (thumb_worker_request → decode_thumb_rgba off-thread → thumb_worker_collect

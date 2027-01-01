@@ -204,6 +204,10 @@ set_transform :: proc(path: string, t: ClipTransform) {
 	// transformed (ui_scrub.odin's invalidate_scrub_textures; the 03-05
 	// control bar rides this same path).
 	invalidate_scrub_textures()
+
+	// 04-06 (decision 26): gallery thumbs bake the display transform too —
+	// flag the thumb cache for a wholesale clear on the next gallery frame.
+	thumbs_dirty = true
 }
 
 // transforms_write_all — rewrite the whole TSV from `transforms` +

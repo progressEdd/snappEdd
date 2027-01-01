@@ -236,6 +236,16 @@ grid_columns :: proc(c: ^AppState) -> int {
 // ---------------------------------------------------------------------------
 
 build_gallery :: proc(c: ^AppState) {
+	// 04-06: a set_transform happened since the last frame — every cached
+	// thumb may hold pre-transform pixels. Clear wholesale (rare, user-driven).
+	// (c.thumbs is map[string]rl.Texture2D per the thumb_cache contract —
+	// thumb_bad/thumb_pending hold no pixels and need no clearing.)
+	if thumbs_dirty {
+		for _, v in c.thumbs { rl.UnloadTexture(v) }
+		delete(c.thumbs)
+		c.thumbs = make(map[string]rl.Texture2D)
+		thumbs_dirty = false
+	}
 	cols, total_rows, row_h, tile_h, content_h, viewport_h := grid_metrics(c)
 	update_status_text(c)
 	n := len(c.entries)
