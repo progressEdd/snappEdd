@@ -700,6 +700,15 @@ scrub_press_pos:  rl.Vector2
 strip_dragging: bool = false
 drag_moved: bool = false
 
+// Middle-drag pan state (04-08, todo 14) — KisPanAction mirror (research
+// §2.1): press inside the preview records the grab point + pan origin;
+// every move translates pan 1:1 with the cursor (canvas follows the
+// cursor); release restores the default cursor. Works at any zoom (at fit
+// clamp_scrub_pan zeroes the pan, so the gesture is a harmless no-op).
+middle_pan_active: bool = false
+middle_pan_origin: rl.Vector2
+middle_pan_grab:   rl.Vector2
+
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
 	if c.view != .Scrub { return }
 	mouse := rl.GetMousePosition()
@@ -804,6 +813,33 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 			scrub.pan.x += d.x
 			scrub.pan.y += d.y
 			clamp_scrub_pan()
+		}
+	}
+
+	// Middle-drag pan (04-08, todo 14) — Krita's KisPanAction (research §2.1):
+	// pan translates 1:1 with the cursor; the standard grabbing hand shows
+	// during the gesture. raylib's SetMouseCursor(.POINTING_HAND) IS the GLFW
+	// standard hand — libraylib maps enum+0x36000 to glfwCreateStandardCursor
+	// (disassembly of libraylib-6.2 SetMouseCursor @ 0x4c4f0; POINTING_HAND=4
+	// → 0x36004 = GLFW_POINTING_HAND_CURSOR, glfw3.h:1212/1287). No GLFW
+	// import needed.
+	if rl.IsMouseButtonPressed(.MIDDLE) && in_preview {
+		middle_pan_active = true
+		middle_pan_origin = scrub.pan
+		middle_pan_grab = mouse
+		rl.SetMouseCursor(.POINTING_HAND)
+	}
+	if middle_pan_active {
+		if rl.IsMouseButtonDown(.MIDDLE) {
+			d := rl.GetMouseDelta()
+			scrub.pan.x = middle_pan_origin.x + (mouse.x - middle_pan_grab.x)
+			scrub.pan.y = middle_pan_origin.y + (mouse.y - middle_pan_grab.y)
+			clamp_scrub_pan()
+		} else {
+			// Release (even outside the window — IsMouseButtonDown is false):
+			// end the gesture, restore the arrow.
+			middle_pan_active = false
+			rl.SetMouseCursor(.DEFAULT)
 		}
 	}
 
