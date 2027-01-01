@@ -146,6 +146,34 @@ transform_for :: proc(path: string) -> ClipTransform {
 	return t
 }
 
+// orientation_to_transform — the ClipTransform that displays stored pixels
+// upright for EXIF Orientation values 1–8. Pre-verified against Pillow's
+// exif_transpose (04-06 Task 2):
+//   1 identity | 2 mirror | 3 mirror+flip (180°) | 4 flip
+//   5 rotate1+mirror | 6 rotate1 | 7 rotate1+flip | 8 rotate1+mirror+flip
+// (rotate90 = quarter turns CW as transform_frame_rgb applies them.)
+orientation_to_transform :: proc(o: i32) -> ClipTransform {
+	switch o {
+	case 2: return ClipTransform{rotate90 = 0, mirror = true,  flip = false}
+	case 3: return ClipTransform{rotate90 = 0, mirror = true,  flip = true}
+	case 4: return ClipTransform{rotate90 = 0, mirror = false, flip = true}
+	case 5: return ClipTransform{rotate90 = 1, mirror = true,  flip = false}
+	case 6: return ClipTransform{rotate90 = 1, mirror = false, flip = false}
+	case 7: return ClipTransform{rotate90 = 1, mirror = false, flip = true}
+	case 8: return ClipTransform{rotate90 = 1, mirror = true,  flip = true}
+	}
+	return {} // 1, 0, anything else: identity
+}
+
+// display_transform_for — the two-stage transform for gallery/filmstrip
+// rendering: EXIF Orientation first (04-06, decision 26), then the user's
+// stored transform. Returns the orientation transform when the user has no
+// entry; both stages are applied by the callers via two transform_frame_rgb
+// passes (orientation is 99.9% identity — the second pass is skipped then).
+display_transform_for :: proc(path: string, kind: MediaKind) -> (orient: ClipTransform, user: ClipTransform) {
+	return orientation_to_transform(entry_orientation(path, kind)), transform_for(path)
+}
+
 // set_transform — mutate the map, write the line through to the TSV
 // immediately (write-on-edit), creating ~/.local/state/snappEdd/ if needed
 // (os.make_directory_all — this build's os.make_path equivalent), and signal
