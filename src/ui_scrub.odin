@@ -709,6 +709,83 @@ middle_pan_active: bool = false
 middle_pan_origin: rl.Vector2
 middle_pan_grab:   rl.Vector2
 
+// Zoom-lens state (04-09, todo 26 / decision 24): the magnifier lens is a
+// DRAWN sprite (raylib primitives), not a custom cursor — raylib 6.2's
+// SetMouseCursor only wraps GLFW standard cursors (libraylib disassembly:
+// glfwCreateStandardCursor(enum + 0x36000)), so a magnifier glyph would need
+// platform cursor code raylib does not expose. Drawing it is the
+// research-endorsed route (research/gwenview-zoom-ux.md line 110).
+// Trigger = ACTIVE Ctrl+wheel zoom gesture only (decision 24: "only during
+// an active zoom gesture", "pointer/mouse devices only, never touch") — the
+// timer is set by the Ctrl+wheel block and decays; pinch (touch) never sets
+// it, so the lens is structurally mouse-only.
+zoom_gesture_timer: f32 = 0.0 // seconds remaining of "gesture live" (set 0.35 per wheel step)
+zoom_lens_alpha:    f32 = 0.0 // eased 0..1 — fades the lens in/out
+
+// draw_scrub_overlays — per-frame lens bookkeeping + the bird's-eye call
+// (Task 2). Called from draw_scrub_preview's zoom branch. `box` is the
+// preview custom-command box; `mouse` the cursor; `tex` the drawn frame
+// texture (full-res while zoomed).
+draw_scrub_overlays :: proc(tex: rl.Texture2D, box: rl.Rectangle, mouse: rl.Vector2) {
+	// Gesture timer decay (04-09).
+	zoom_gesture_timer = max(0.0, zoom_gesture_timer - rl.GetFrameTime())
+
+	// Lens live only during the active gesture with the cursor over the
+	// preview (decision 24). Ease alpha ~12/s so it fades in on gesture
+	// start and out on release.
+	lens_on := zoom_gesture_timer > 0.0 && point_in_box(mouse, box)
+	target: f32 = 0.0 // explicit f32 — bare 0.0 would be f64 (Odin default)
+	if lens_on { target = 1.0 }
+	zoom_lens_alpha += (target - zoom_lens_alpha) * min(1.0, rl.GetFrameTime() * 12.0)
+	if zoom_lens_alpha < 0.01 { zoom_lens_alpha = 0.0 }
+
+	if zoom_lens_alpha > 0.0 { draw_zoom_lens(tex, box, mouse, zoom_lens_alpha) }
+}
+
+// draw_zoom_lens — magnifier loupe drawn at the cursor (04-09, decision 24).
+// Shows the frame region under the cursor at 2× the CURRENT drawn scale:
+// drawn scale is scrub.last_dw / tex.width screen px per texel, the lens is
+// 2r screen px wide, so the source window is r / drawn_scale texels wide.
+// `alpha` fades the whole sprite. Drawn AFTER the preview scissor ends, so
+// it is never clipped; its center is clamped on-screen so it stays whole.
+draw_zoom_lens :: proc(tex: rl.Texture2D, box: rl.Rectangle, mouse: rl.Vector2, alpha: f32) {
+	if alpha <= 0.0 { return }
+	r := ui(36) // lens radius (ui-scaled — 04-03)
+
+	// Frame top-left in screen coords (same formula as the zoom branch's dst).
+	fl := box.x + box.width*0.5 + scrub.pan.x - scrub.last_dw*0.5
+	ft := box.y + box.height*0.5 + scrub.pan.y - scrub.last_dh*0.5
+
+	// Cursor → texel coords in `tex`.
+	cx := (mouse.x - fl) / scrub.last_dw * f32(tex.width)
+	cy := (mouse.y - ft) / scrub.last_dh * f32(tex.height)
+
+	// Source window: 2× the drawn scale. drawn_scale = last_dw / tex.width
+	// screen px per texel → window width in texels = (2r) / (2 * drawn_scale)
+	// = r * tex.width / last_dw. Guard against last_dw == 0 (first frame).
+	sw := r * f32(tex.width) / max(scrub.last_dw, 1.0)
+	sh := r * f32(tex.height) / max(scrub.last_dh, 1.0)
+	src := rl.Rectangle{cx - sw*0.5, cy - sh*0.5, sw, sh}
+
+	// Keep the lens center on-screen (margin for the handle at 45°).
+	lx := min(max(mouse.x, r + 4), f32(rl.GetScreenWidth()) - r - 24)
+	ly := min(max(mouse.y, r + 4), f32(rl.GetScreenHeight()) - r - 24)
+
+	// Dark translucent fill so the lens reads over bright frames.
+	rl.DrawCircleV(rl.Vector2{lx, ly}, r, rl.Color{10, 10, 10, u8(140 * alpha)})
+	// Magnified content, scissored to the lens bounding box.
+	rl.BeginScissorMode(i32(lx - r), i32(ly - r), i32(r*2), i32(r*2))
+	rl.DrawTexturePro(tex, src, rl.Rectangle{lx - r, ly - r, r*2, r*2}, rl.Vector2{0, 0}, 0, rl.Color{255, 255, 255, u8(220 * alpha)})
+	rl.EndScissorMode()
+	// Ring + handle at 45°.
+	rl.DrawCircleLinesEx(rl.Vector2{lx, ly}, r, ui(2.5), rl.Color{220, 220, 220, u8(230 * alpha)})
+	hd := rl.Vector2{r*0.7071, r*0.7071}
+	rl.DrawLineEx(rl.Vector2{lx + hd.x, ly + hd.y}, rl.Vector2{lx + hd.x*1.9, ly + hd.y*1.9}, ui(4), rl.Color{220, 220, 220, u8(230 * alpha)})
+	// Crosshair at the lens center marks the exact pixel of interest.
+	rl.DrawLineEx(rl.Vector2{lx - 4, ly}, rl.Vector2{lx + 4, ly}, 1, rl.Color{220, 220, 220, u8(160 * alpha)})
+	rl.DrawLineEx(rl.Vector2{lx, ly - 4}, rl.Vector2{lx, ly + 4}, 1, rl.Color{220, 220, 220, u8(160 * alpha)})
+}
+
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
 	if c.view != .Scrub { return }
 	mouse := rl.GetMousePosition()
@@ -778,6 +855,7 @@ scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCom
 	if rl.IsKeyDown(.LEFT_CONTROL) && in_preview {
 		if wheel := rl.GetMouseWheelMove(); wheel != 0 {
 			set_scrub_zoom_at(scrub.zoom * math.pow(1.25, wheel), mouse)
+			zoom_gesture_timer = 0.35 // lens trigger (04-09, decision 24)
 		}
 	}
 
@@ -1024,6 +1102,9 @@ draw_scrub_preview :: proc(c: ^AppState, box: rl.Rectangle) {
 				rl.BeginScissorMode(i32(box.x), i32(box.y), i32(box.width), i32(box.height))
 				rl.DrawTexturePro(tex, src, dst, rl.Vector2{0, 0}, 0, rl.WHITE)
 				rl.EndScissorMode()
+				// Zoom feedback (04-09): magnifier lens during the Ctrl+wheel
+				// gesture; bird's-eye navigator whenever zoomed in (Task 2).
+				draw_scrub_overlays(tex, box, rl.GetMousePosition())
 				return
 			}
 		} else {
