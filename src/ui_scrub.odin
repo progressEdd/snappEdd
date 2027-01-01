@@ -409,7 +409,9 @@ scrub_status_text: string
 
 update_scrub_status :: proc() {
 	fresh := ""
-	if scrub.status_error != "" {
+	if vim_msg_timer > 0 {
+		fresh = vim_msg // 04-11: transient toggle confirmation
+	} else if scrub.status_error != "" {
 		fresh = scrub.status_error
 	} else if len(scrub.uniques) > 0 {
 		frame_no := scrub.uniques[scrub.current_unique] + 1
@@ -418,9 +420,14 @@ update_scrub_status :: proc() {
 			fresh = fmt.aprintf("%s · saved %s", fresh, scrub.saved_name)
 		}
 	} else if scrub.loading {
-		fresh = "loading clip…"
+		fresh = "loading clip…" // existing branch — kept (the plan's snippet
+		                         // predates it; dropping it would regress the
+		                         // loading status line).
 	} else {
 		fresh = scrub_basename(scrub.clip_path)
+	}
+	if vim_mode && vim_msg_timer <= 0 {
+		fresh = fmt.aprintf("%s · VIM", fresh) // decision 18: make the invisible mode visible
 	}
 	if fresh != scrub_status_text {
 		scrub_status_text = fresh // previous string bounded-leaks (one per change)
@@ -904,6 +911,7 @@ birdseye_panel_rect :: proc(box: rl.Rectangle) -> rl.Rectangle {
 }
 
 scrub_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
+	if palette_open { return } // 04-11: the palette overlay eats pointer input
 	if c.view != .Scrub { birdseye_dragging = false; return }
 	mouse := rl.GetMousePosition()
 	button_down := rl.IsMouseButtonDown(.LEFT)

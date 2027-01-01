@@ -286,9 +286,14 @@ save_prefs_last_folder :: proc(dir: string) {
 // ---------------------------------------------------------------------------
 
 handle_input :: proc(c: ^AppState) {
+	vim_tick() // 04-11: decay the transient status message (every view, every frame)
+	if palette_open {
+		palette_input(c) // 04-11: palette owns all input while open
+		return
+	}
 	switch c.view {
 	case .FolderPrompt:
-		handle_prompt_input(c)
+		handle_prompt_input(c) // vim is inert while typing a path
 	case .Gallery:
 		handle_gallery_input(c)
 	case .Scrub:
@@ -325,6 +330,7 @@ handle_scrub_input :: proc(c: ^AppState) {
 	// second one (the plan's separate transform loop merged here for that
 	// reason; every key contract is unchanged).
 	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		if vim_char(c, rune(ch)) { continue } // 04-11: ':' / Space / g / G (j/k/h/l/w/b/e stay with the maps below or go unclaimed)
 		switch rune(ch) {
 		case ',':
 			transform_rotate(c, -1) // rotate CCW, persists via set_transform

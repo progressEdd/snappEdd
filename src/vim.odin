@@ -111,6 +111,11 @@ vim_goto_last :: proc(c: ^AppState) {
 palette_refilter :: proc() {
 	q := strings.to_lower(palette_query)
 	n := 0
+	// Restore the full backing length before writing: a previous refilter
+	// truncated the slice to [:n], and writing at index ≥ len would panic
+	// (the plan's verbatim body does exactly that — e.g. "reset" → "" —
+	// so the backing array is re-attached at the top of every call).
+	palette_filtered = palette_filtered_idx[:]
 	for i := 0; i < len(palette_cmds); i += 1 {
 		name := strings.to_lower(palette_cmds[i])
 		if q == "" || strings.contains(name, q) {
@@ -173,4 +178,60 @@ vim_char :: proc(c: ^AppState, ch: rune) -> bool {
 	}
 	vim_pending_g = false
 	return false
+}
+// --- palette: keyboard input (the ONLY input while palette_open) ------------
+// (Moved up from Task 3: handle_input in src/app.odin routes to palette_input
+// as soon as the palette opens, so Task 2's "compiles clean" verify requires
+// it here. Bodies are verbatim from the plan.)
+
+palette_input :: proc(c: ^AppState) {
+	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		if ch >= 32 && ch < 127 {
+			palette_query = fmt.aprintf("%s%c", palette_query, rune(ch))
+			palette_refilter()
+		}
+	}
+	if rl.IsKeyPressed(.BACKSPACE) && len(palette_query) > 0 {
+		palette_query = palette_query[:len(palette_query) - 1] // ASCII-only queries
+		palette_refilter()
+	}
+	if rl.IsKeyPressed(.UP) && len(palette_filtered) > 0 {
+		palette_sel = (palette_sel + len(palette_filtered) - 1) % len(palette_filtered)
+	}
+	if rl.IsKeyPressed(.DOWN) && len(palette_filtered) > 0 {
+		palette_sel = (palette_sel + 1) % len(palette_filtered)
+	}
+	if rl.IsKeyPressed(.ESCAPE) {
+		palette_open = false
+		return
+	}
+	if rl.IsKeyPressed(.ENTER) && len(palette_filtered) > 0 && palette_sel < len(palette_filtered) {
+		palette_run(c, palette_cmds[palette_filtered[palette_sel]])
+	}
+}
+
+palette_run :: proc(c: ^AppState, cmd: string) {
+	palette_open = false
+	switch cmd {
+	case "open-folder":
+		c.view = .FolderPrompt
+		if c.folder != "" { c.prompt_path = c.folder }
+	case "save-frame":
+		if c.view == .Scrub {
+			scrub_save_current(c)
+		} else {
+			vim_msg = "save-frame — no clip open" // status-line feedback, same channel as the toggle message
+			vim_msg_timer = 2.0
+		}
+	case "reset-zoom":
+		if c.view == .Gallery {
+			c.tile_w = ui(f32(ZOOM_DEFAULT))
+			c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y)
+		} else {
+			unwind_scrub_zoom()
+		}
+	case "quit":
+		c.quit = true
+	case:
+	}
 }

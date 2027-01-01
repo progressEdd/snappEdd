@@ -119,10 +119,15 @@ grid_scroll_dir: int = 1
 status_text: string
 
 update_status_text :: proc(c: ^AppState) {
-	fresh := fmt.aprintf("%d images, %d videos", c.image_count, c.video_count)
+	fresh := ""
+	if vim_msg_timer > 0 {
+		fresh = vim_msg // 04-11: transient "vim mode enabled/disabled"
+	} else {
+		fresh = fmt.aprintf("%d images, %d videos", c.image_count, c.video_count)
+	}
 	if fresh != status_text {
 		status_text = fresh // the previous string is bounded-leaked (one per
-		                   // folder open) — deliberately: never freed while a
+		                   // change) — deliberately: never freed while a
 		                   // layout may still reference it.
 	}
 }
@@ -551,6 +556,7 @@ point_in_box :: proc(p: rl.Vector2, b: rl.Rectangle) -> bool {
 // tile width live. Touch arrives here as mouse events through raylib/GLFW —
 // tap = click, drag = drag-scroll (scroll_by): one code path for both input types.
 gallery_pointer_pass :: proc(c: ^AppState, commands: clay.ClayArray(clay.RenderCommand)) {
+	if palette_open { return } // 04-11: the palette overlay eats pointer input
 	// Buttons are plain Clay rects, hit-tested by element id (works in every
 	// view: Open on the prompt, "Pick folder…" in the breadcrumb).
 	if rl.IsMouseButtonReleased(.LEFT) {
@@ -924,6 +930,12 @@ gallery_key_action :: proc(c: ^AppState, key: rl.KeyboardKey) {
 }
 
 handle_gallery_input :: proc(c: ^AppState) {
+	// 04-11: ':' opens the palette; Space toggles vim; vim motions ride the
+	// char queue when the mode is on. Unconsumed chars fall through and are
+	// dropped (the gallery has no text input).
+	for ch := rl.GetCharPressed(); ch > 0; ch = rl.GetCharPressed() {
+		_ = vim_char(c, rune(ch))
+	}
 	for {
 		k := rl.GetKeyPressed()
 		if k == .KEY_NULL { break }
