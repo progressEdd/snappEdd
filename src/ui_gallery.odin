@@ -100,6 +100,11 @@ press_index: int  = -1
 press_pos:   rl.Vector2
 slider_dragging: bool = false
 
+// grid_scroll_dir — +1 scrolling toward later rows (down), -1 toward earlier
+// rows (up); set from the sign of the delta every scroll applies (04-05).
+// The look-ahead emit window extends in this direction only (UIF-06).
+grid_scroll_dir: int = 1
+
 // Status-bar text, rebuilt only when the counts change (Clay's measure cache
 // holds string pointers — a fresh fmt.aprintf every frame would dangle).
 status_text: string
@@ -217,6 +222,7 @@ scroll_selection_into_view :: proc(c: ^AppState) {
 
 // scroll_by pages the grid by dy pixels (PageUp / PageDown, wheel, drag).
 scroll_by :: proc(c: ^AppState, dy: f32) {
+	if dy > 0 { grid_scroll_dir = 1 } else if dy < 0 { grid_scroll_dir = -1 }
 	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y + dy)
 }
 
@@ -236,23 +242,30 @@ build_gallery :: proc(c: ^AppState) {
 	// Zoom changes can shrink the content below the current scroll — clamp.
 	c.grid_scroll_y = clamp_scroll_y(c, c.grid_scroll_y)
 
-	// --- virtualization window: visible rows ± one screen of margin ---
+	// --- virtualization window: visible rows ± one screen of margin, PLUS a
+	// directional look-ahead of one screen in the scroll direction (04-05,
+	// UIF-06 — decode runs ahead of the viewport instead of behind it) ---
 	first_row, last_row := 0, total_rows - 1
+	first_vis, last_vis := 0, total_rows - 1
 	if total_rows > 0 && row_h > 0 {
 		scroll_y := c.grid_scroll_y
-		first_vis := max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
-		last_vis := min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
+		first_vis = max(0, int((scroll_y - ui(f32(GRID_PAD)))/row_h))
+		last_vis = min(total_rows - 1, int((scroll_y + viewport_h - ui(f32(GRID_PAD)))/row_h) + 1)
 		margin_rows := max(1, int(viewport_h/row_h))
-		// Emit margin shrinks toward 1 row when the emit window would
-		// outgrow the thumb cache — a window bigger than the cache cannot
-		// be retained, so emit less rather than thrash (VFX-03, 03-03 Task 2).
-		for margin_rows > 1 {
-			emitted := (last_vis - first_vis + 1 + 2 * margin_rows) * cols
+		// Look-ahead rows: one extra screen toward later rows when scrolling
+		// down, toward earlier rows when scrolling up.
+		la_lo, la_hi := 0, 0
+		if grid_scroll_dir >= 0 { la_hi = margin_rows } else { la_lo = margin_rows }
+		// Emit-window budget (VFX-03, 03-03 Task 2): shrink look-ahead first,
+		// then the symmetric margin (never below 1) — a window bigger than the
+		// thumb cache cannot be retained, so emit less rather than thrash.
+		for {
+			emitted := (last_vis - first_vis + 1 + 2*margin_rows + la_lo + la_hi) * cols
 			if emitted <= thumb_cache_cap() { break }
-			margin_rows -= 1
+			if la_hi > la_lo { la_hi -= 1 } else if la_lo > 0 { la_lo -= 1 } else if margin_rows > 1 { margin_rows -= 1 } else { break }
 		}
-		first_row = max(0, first_vis - margin_rows)
-		last_row = min(total_rows - 1, last_vis + margin_rows)
+		first_row = max(0, first_vis - margin_rows - la_lo)
+		last_row = min(total_rows - 1, last_vis + margin_rows + la_hi)
 	}
 
 	// --- tile payloads: fixed size before emission; pointers stay valid ---
@@ -273,9 +286,13 @@ build_gallery :: proc(c: ^AppState) {
 				// this frame, so evict_thumbs_beyond_cap never picks it (VFX-03).
 				if c.thumb_emit_stamp == nil { c.thumb_emit_stamp = make(map[string]int) }
 				c.thumb_emit_stamp[c.entries[idx].path] = c.frame_count
-				// 02-03: enqueue the miss for the decode worker (cache-only
-				// draw_tile shows a placeholder until thumb_worker_collect lands).
-				thumb_worker_request(c, c.entries[idx])
+				// 02-03: enqueue the miss for the decode worker; 04-05: rows
+				// outside the visible window go to the look-ahead segment.
+				if r < first_vis || r > last_vis {
+					thumb_worker_request_ahead(c, c.entries[idx])
+				} else {
+					thumb_worker_request(c, c.entries[idx])
+				}
 			} else {
 				append(&tile_payloads, TileInfo{kind = .None, index = -1})
 			}
